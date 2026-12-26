@@ -22,7 +22,11 @@ from app.domain.context import (
 )
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
-from app.schemas.download import ExistingTaskRejection, is_unconfirmed_download_message
+from app.schemas.download import (
+    DOWNLOAD_TASK_MANAGED_PENDING,
+    ExistingTaskRejection,
+    is_unconfirmed_download_message,
+)
 from app.schemas.mediaserver import NotExistMediaInfo
 from app.schemas.types import (
     MediaType,
@@ -381,6 +385,13 @@ class _BatchDownloadRun:
         if download_id:
             return "accepted"
         if is_unconfirmed_download_message(message):
+            if message == DOWNLOAD_TASK_MANAGED_PENDING and context.meta_info:
+                # 选集可能尚未落地。整季互斥，同时保留实际请求集数用于后续核对。
+                self.unconfirmed_seasons.update(
+                    (key, season) for key in self.no_exists
+                    if self.owner._matches_media_identity(context.media_info, key)
+                    for season in context.meta_info.season_list
+                )
             return "unconfirmed"
         rejection = ExistingTaskRejection.from_message(message)
         if rejection is not None and rejection.is_target_specific:
@@ -680,10 +691,8 @@ class _BatchDownloadRun:
         """
         按优先级解析多集包，只扣减已成功提交的选中集数。
         """
-        if (media_key, season) in self.unconfirmed_seasons:
-            return
         for context in self.contexts:
-            if runtime_stop_state.is_system_stopped:
+            if (media_key, season) in self.unconfirmed_seasons or runtime_stop_state.is_system_stopped:
                 break
             media, meta = context.media_info, context.meta_info
             if media is None or meta is None or media.type != MediaType.TV:

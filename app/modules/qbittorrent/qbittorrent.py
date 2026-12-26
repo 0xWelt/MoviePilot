@@ -119,6 +119,12 @@ def _file_snapshot(indices: object, priority: object) -> tuple[int, ...]:
     return values
 
 
+class SubmissionUnconfirmed(DownloadConflict):
+    """
+    受管新增已经进入提交阶段，响应或保护方回执不足以确定结果。
+    """
+
+
 class _SingleSubmission:
     """
     仅为一次调用借用当前客户端。沿用 SDK 的业务表单、认证会话、TLS 和版本检查，
@@ -770,6 +776,7 @@ class Qbittorrent:
             _check_claimed_add(kwargs, urls if guard_claim is not None else None, is_auto, is_paused)
         elif kwargs.get("is_skip_checking") is not None:
             kwargs.setdefault("seedMode", kwargs["is_skip_checking"])
+        submitted = False
         try:
             client = self.qbc
             hashes, files = _addition_resources(content)
@@ -782,6 +789,7 @@ class Qbittorrent:
                     if self.__sync_download_cookies(url=urls, cookie_header=cookie):
                         cookie_to_use = None
 
+                submitted = protection_enabled() and guard_claim is None
                 qbc_ret = _submit(client, "torrents_add",
                     urls=urls,
                     torrent_files=torrent_files,
@@ -799,9 +807,11 @@ class Qbittorrent:
                 if protection_enabled() and not result[0]:
                     raise DownloadConflict("下载器未确认新增任务，请核对任务状态")
                 return result
-        except DownloadConflict:
-            raise
         except Exception as err:
+            if submitted:
+                raise SubmissionUnconfirmed("受管新增结果未确认") from None
+            if isinstance(err, DownloadConflict):
+                raise
             logger.error(f"添加种子出错：{str(err)}")
             return False, []
 

@@ -112,6 +112,15 @@ class DownloadPendingSnapshot:
     last_checked_at: Optional[str] = None
 
     @property
+    def requires_review(self) -> bool:
+        """
+        受管操作未决时，只有核实原任务及其结果后才能显式收口。
+
+        :return: 是否禁止自动选集、启动、转正及释放
+        """
+        return bool(self.payload and self.payload.get("managed_pending") is True)
+
+    @property
     def covered_seasons(self) -> tuple[int, ...]:
         """
         返回电视剧待确认提交覆盖的季号集合。
@@ -279,7 +288,7 @@ def pending_blocked_tv_scope(
         covered_seasons = record.covered_seasons
         if covered_seasons and season not in covered_seasons:
             continue
-        if not record.episodes:
+        if record.requires_review or not record.episodes:
             return True, frozenset()
         blocked_episodes.update(record.episodes)
     return False, frozenset(blocked_episodes)

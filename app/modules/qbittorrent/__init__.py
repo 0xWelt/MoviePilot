@@ -8,17 +8,18 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
-from app.application.download.protection import DownloadConflict, record_pause_query
+from app.application.download.protection import DownloadConflict, protection_enabled, record_pause_query
 from app.domain import torrent as torrent_rules
 from app.domain.metainfo import MetaInfo
 from app.foundation import size as size_tools
 from app.foundation import temporal as time_tools
 from app.foundation import text as text_tools
 from app.modules._base.downloader import _DownloaderModuleBase
-from app.modules.qbittorrent.qbittorrent import Qbittorrent
+from app.modules.qbittorrent.qbittorrent import Qbittorrent, SubmissionUnconfirmed
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.schemas.dashboard import DownloaderInfo as _SchemaDownloaderInfo
+from app.schemas.download import DOWNLOAD_TASK_MANAGED_PENDING
 from app.schemas.transfer import DownloaderFile, DownloaderTorrent
 from app.schemas.types import (
     DownloaderType,
@@ -176,6 +177,7 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
         # 如果要选择文件则先暂停
         is_paused = True if episodes else False
         torrent_hash = None
+        managed_add = False
         temporary_tag_cleaned = False
         try:
             state, added_torrent_ids = server.add_torrent(
@@ -214,6 +216,7 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
                         del torrents
                 return None, None, None, f"添加种子任务失败：{torrent_desc}"
             else:
+                managed_add = protection_enabled()
                 result, torrent_hash, temporary_tag_cleaned = self._finish_added_task(
                     server=server,
                     added_torrent_ids=added_torrent_ids,
@@ -230,8 +233,12 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
                 )
                 return result
 
-        except DownloadConflict:
-            # 预占未通过时没有新标签可删，结果不明时保留现场供对账。
+        except Exception as error:
+            if managed_add or isinstance(error, SubmissionUnconfirmed):
+                temporary_tag_cleaned = True
+                return downloader or self.get_default_config_name(), None, None, DOWNLOAD_TASK_MANAGED_PENDING
+            if not isinstance(error, DownloadConflict):
+                raise
             temporary_tag_cleaned = True
             return None, None, None, "下载任务存在资源冲突，暂未确认受理"
         finally:
@@ -264,6 +271,9 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
         torrent_hash = next(iter(added_torrent_ids), None)
         if not torrent_hash:
             torrent_hash = server.get_torrent_id_by_tag(tags=tag)
+        # 受管新增只接受原种子的明确回执。定位超时不得转入已有任务的修改分支。
+        if protection_enabled() and (not torrent_hash or torrent_hash.lower() not in expected_hashes):
+            raise SubmissionUnconfirmed
         if not torrent_hash and expected_hashes:
             torrent_hash, existing_hash = self._locate_added_task_by_hashes(server, tag, expected_hashes)
             if existing_hash is not None:
@@ -535,6 +545,8 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
         """
         selected, message = self._select_download_files(server, torrent_hash, episodes, custom_words, episode_selection)
         if not selected:
+            if protection_enabled():
+                return downloader or self.get_default_config_name(), None, None, DOWNLOAD_TASK_MANAGED_PENDING
             return None, None, None, self._discard_failed_selection(server, torrent_hash, message)
         return downloader or self.get_default_config_name(), torrent_hash, torrent_layout, message
 
@@ -678,6 +690,8 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
             if server.is_force_resume() else server.start_torrents(torrent_hash)
         )
         if not started:
+            if protection_enabled():
+                return False, DOWNLOAD_TASK_MANAGED_PENDING
             if server.stop_torrents(torrent_hash):
                 return False, f"{failure}：启动任务未确认，未记录成功"
             return False, f"选集失败，任务 {torrent_hash} 启动任务未确认，请在下载器核实，未记录成功"

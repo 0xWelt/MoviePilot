@@ -170,6 +170,7 @@ SCHEMA_EXPORTS = {
     'CustomRule': ('app.schemas.rule', 'CustomRule'),
     'DOWNLOAD_TASK_ALREADY_EXISTS': ('app.schemas.download', 'DOWNLOAD_TASK_ALREADY_EXISTS'),
     'DOWNLOAD_TASK_FILES_APPENDED': ('app.schemas.download', 'DOWNLOAD_TASK_FILES_APPENDED'),
+    'DOWNLOAD_TASK_MANAGED_PENDING': ('app.schemas.download', 'DOWNLOAD_TASK_MANAGED_PENDING'),
     'DOWNLOAD_TASK_RESUMED': ('app.schemas.download', 'DOWNLOAD_TASK_RESUMED'),
     'DOWNLOAD_TASK_UNCONFIRMED_PREFIX': ('app.schemas.download', 'DOWNLOAD_TASK_UNCONFIRMED_PREFIX'),
     'DashboardMemoryInfo': ('app.schemas.dashboard', 'DashboardMemoryInfo'),

@@ -22,6 +22,8 @@ DOWNLOAD_TASK_ALREADY_EXISTS = "下载任务已存在"
 DOWNLOAD_TASK_FILES_APPENDED = "下载任务已存在，已追加选择本次目标文件"
 # 用户手动指定种子，目标文件此前已选中但任务已暂停、目标未下完：恢复了该任务，下载链按新增下载发送通知。
 DOWNLOAD_TASK_RESUMED = "下载任务已存在，已恢复下载"
+# 已越过受管新增提交边界。后续只能核对原操作，不得按普通延迟出现的任务补发写入。
+DOWNLOAD_TASK_MANAGED_PENDING = "受管下载结果未确认，请核对原任务，暂停自动换源"
 # 下载器已受理添加请求，但轮询确认超时仍未查到任务时的固定说明开头。
 # 下载链据此区分“明确拒绝添加”与“已受理但状态未知”：后者不得立即当成可安全换版本的失败，
 # 须先保留待确认状态并按已知种子标识重新核对。
@@ -30,12 +32,12 @@ DOWNLOAD_TASK_UNCONFIRMED_PREFIX = "下载任务添加成功，但获取"
 
 def is_unconfirmed_download_message(message: Optional[str]) -> bool:
     """
-    判断下载器返回的说明是否表示“添加请求已受理，但任务信息尚未确认”。
+    判断下载器是否已受理但尚未确认任务信息，或已进入受管提交且结果未决。
 
     :param message: 下载器 ``download()`` 返回的第四项说明
     :return: 属于已受理但未确认状态时返回 True，否则返回 False
     """
-    return bool(message and message.startswith(DOWNLOAD_TASK_UNCONFIRMED_PREFIX))
+    return message == DOWNLOAD_TASK_MANAGED_PENDING or bool(message and message.startswith(DOWNLOAD_TASK_UNCONFIRMED_PREFIX))
 
 
 class PendingDownloadCheckStatus(str, _Enum):

@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11753,
-  "edge_sha256": "dfaccea6fb488bda925c952e93b9faca7ed0a26b14b0bdce3f5392c97a35f13d",
+  "edge_count": 11754,
+  "edge_sha256": "3e9315ffb965e02f1de21ae966820aca9eb4448fcdd5412dcc96a0267c5166e4",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9784,6 +9784,7 @@
     "app.modules.qbittorrent -> app.runtime.settings",
     "app.modules.qbittorrent -> app.schemas",
     "app.modules.qbittorrent -> app.schemas.dashboard",
+    "app.modules.qbittorrent -> app.schemas.download",
     "app.modules.qbittorrent -> app.schemas.transfer",
     "app.modules.qbittorrent -> app.schemas.types",
     "app.modules.qbittorrent.qbittorrent -> app.application",

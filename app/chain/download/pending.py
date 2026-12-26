@@ -33,6 +33,7 @@ from app.domain.metainfo import MetaInfo
 from app.runtime.locks import downloader_task_locks
 from app.runtime.log import logger
 from app.schemas.download import (
+    DOWNLOAD_TASK_MANAGED_PENDING,
     DownloadTaskAction,
     PendingDownloadCheckResult,
     PendingDownloadCheckStatus,
@@ -494,6 +495,8 @@ class DownloadPendingOwner(_DownloadOwnerBase):
                 owner_identity=owner_identity,
                 task_reference=task_reference,
             )
+            if error_msg == DOWNLOAD_TASK_MANAGED_PENDING:
+                payload["managed_pending"] = True
             write = DownloadPendingWrite(
                 pending_key=pending_key,
                 target_key=target_key,
@@ -517,8 +520,7 @@ class DownloadPendingOwner(_DownloadOwnerBase):
             self._persist_pending_write(write, snapshot)
 
         logger.warning(
-            f"{media.title_year} 下载请求已被下载器受理，但暂未确认任务信息："
-            f"{torrent.title}（{error_msg}），已保留待确认状态并暂停同目标自动换源，后续将按种子标识重新核对"
+            f"{media.title_year} 下载任务待确认：{torrent.title}（{error_msg}）"
         )
         self.post_message(
             Message(
@@ -530,7 +532,7 @@ class DownloadPendingOwner(_DownloadOwnerBase):
                     f"站点：{torrent.site_name}\n"
                     f"种子名称：{meta.org_string}\n"
                     f"状态说明：{error_msg}\n"
-                    "已保留待确认状态并暂停自动提交其他版本，系统将在后续自动核对下载器中的任务状态。"
+                    "请保留原任务，待确认期间暂停自动提交其他版本。"
                 ),
                 image=media.get_message_image() if hasattr(media, "get_message_image") else None,
                 poster=media.get_poster_image() or None if hasattr(media, "get_poster_image") else None,
@@ -549,6 +551,9 @@ class DownloadPendingOwner(_DownloadOwnerBase):
         """
         repository = self._pending_repository()
         if repository is None:
+            if snapshot.requires_review:
+                with _FALLBACK_PENDING_LOCK:
+                    _FALLBACK_PENDING_RECORDS[write.pending_key] = snapshot
             return
         try:
             repository.upsert(write)
@@ -609,13 +614,15 @@ class DownloadPendingOwner(_DownloadOwnerBase):
         repository = self._pending_repository()
         if repository is not None:
             try:
-                deleted += repository.delete_by_target_key(target_key)
+                for item in repository.list_by_target_keys([target_key]):
+                    if not item.requires_review:
+                        deleted += repository.delete_by_key(item.pending_key)
             except Exception as err:
                 logger.error(f"清理待确认下载状态失败：{err}")
         with _FALLBACK_PENDING_LOCK:
             fallback_keys = [
                 key for key, item in _FALLBACK_PENDING_RECORDS.items()
-                if item.target_key == target_key
+                if item.target_key == target_key and not item.requires_review
             ]
             for key in fallback_keys:
                 _FALLBACK_PENDING_RECORDS.pop(key, None)
@@ -648,6 +655,10 @@ class DownloadPendingOwner(_DownloadOwnerBase):
         still_pending: list[DownloadPendingSnapshot] = []
         released: list[DownloadPendingSnapshot] = []
         for record in candidates:
+            # 普通延迟确认会补选、重启或按超时释放。受管未决只读原记录，不能从同哈希推定归属。
+            if record.requires_review:
+                still_pending.append(record)
+                continue
             outcome, confirmed_item = self._reconcile_single_pending(record, now_time)
             if outcome == "confirmed" and confirmed_item is not None:
                 confirmed.append(confirmed_item)

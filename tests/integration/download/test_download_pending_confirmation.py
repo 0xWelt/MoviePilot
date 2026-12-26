@@ -42,6 +42,7 @@ from app.modules.rtorrent import RtorrentModule
 from app.modules.transmission import TransmissionModule
 from app.schemas.download import (
     DOWNLOAD_TASK_ALREADY_EXISTS,
+    DOWNLOAD_TASK_MANAGED_PENDING,
     PendingDownloadCheckResult,
     PendingDownloadCheckStatus,
     is_unconfirmed_download_message,
@@ -1157,7 +1158,8 @@ def test_pending_fallback_cache_and_third_party_list_torrents_reconcile():
     assert chain.list_pending_downloads() == []
 
 
-def test_tv_complete_and_partial_pack_unconfirmed_blocks_only_affected_episodes():
+@pytest.mark.parametrize("managed", [False, True])
+def test_tv_complete_and_partial_pack_unconfirmed_blocks_only_affected_episodes(managed):
     """
     电视剧完整集与多集拆包阶段遇到未确认提交时，仅封锁受影响集号并放行其余缺失集。
     """
@@ -1202,7 +1204,7 @@ def test_tv_complete_and_partial_pack_unconfirmed_blocks_only_affected_episodes(
 
     def _download_single(context: Context, *, return_detail: bool = False, **kwargs):
         submitted.append(context.torrent_info.title)
-        msg = "下载任务添加成功，但获取Qbittorrent任务信息失败：temp-tag"
+        msg = DOWNLOAD_TASK_MANAGED_PENDING if managed else "下载任务添加成功，但获取Qbittorrent任务信息失败：temp-tag"
         return (None, msg) if return_detail else None
 
     chain.download_single = _download_single
@@ -1234,6 +1236,10 @@ def test_tv_complete_and_partial_pack_unconfirmed_blocks_only_affected_episodes(
     run._read_torrent = MagicMock(return_value=(pack_bytes, [2, 4]))
     run.run()
     assert run.downloaded == []
+    if managed:
+        assert submitted == ["Andor.S01E01.A"]
+        assert ("tmdb:83867", 1) in run.unconfirmed_seasons
+        return
     # E01 的 A 版进入待确认后拦住了 B 版；多集拆包选中 E02 进入待确认后也拦住了拆包 B 版。
     assert submitted == ["Andor.S01E01.A", "Andor.S01E02-E03.A"]
     assert ("tmdb:83867", 1, 1) in run.unconfirmed_episodes
@@ -1652,3 +1658,93 @@ def test_subscribe_settle_confirmed_pending_tv_seasons_episodes_and_best_version
     assert owner.settle_confirmed_pending_downloads(
         (no_sub_item, deleted_sub_item, broken_ctx_item, mismatch_item, title_only_item)
     ) == 1
+
+
+@pytest.mark.parametrize("failure", ["selection", "start", "lookup", "wrong_hash"])
+def test_managed_add_requires_review_before_replacement(monkeypatch, failure):
+    """
+    新增已受理后任一步未决均须保留原意图，不能自动丢弃、补启动或换同季备选。
+    """
+    monkeypatch.setattr("app.application.download.protection._guard", MagicMock())
+    names = ["Show.S01E01.mkv", "Show.S01E02.mkv"]
+    content, digest = _build_torrent_bytes("Show", names)
+    server = MagicMock()
+    added = ["a" * 40] if failure == "wrong_hash" else [digest]
+    server.add_torrent.return_value = (True, [] if failure == "lookup" else added)
+    server.get_torrent_id_by_tag.return_value = None
+    server.get_torrents.return_value = ([], False)
+    server.get_files.side_effect = lambda *_args, **_kwargs: [
+        {"id": i, "name": name, "priority": int(i == 1)} for i, name in enumerate(names)
+    ]
+    server.is_force_resume.return_value = False
+    server.set_files.return_value = failure != "selection"
+    server.start_torrents.return_value = False
+    module = _build_downloader_module(QbittorrentModule, server)
+    actual, task, _, message = module.download(
+        content=content, download_dir=Path("/downloads"), cookie="", downloader="qb", episodes={2},
+    )
+    assert task is None and actual == "qb" and is_unconfirmed_download_message(message)
+    server.delete_torrents.assert_not_called()
+    server.stop_torrents.assert_not_called()
+    assert server.start_torrents.call_count == int(failure == "start")
+
+    context = _tv_context("Show.S01")
+    prepared = SimpleNamespace(
+        media=context.media_info, meta=context.meta_info, torrent=context.torrent_info, torrent_content=content,
+        download_dir=Path("/downloads"), folder_name="Show", file_list=names, download_episodes="2", site_downloader=None,
+    )
+    chain = object.__new__(DownloadChain)
+    repo = TransactionalDownloadPendingRepository(SessionFactory)
+    chain.download_pending_repository = repo
+    chain.post_message = MagicMock()
+    chain.confirm_pending_download = MagicMock()
+    chain.download_history_repository = MagicMock()
+    chain._record_unconfirmed_download(
+        prepared=prepared, context=context, episodes={2}, channel=None, source='Subscribe|{"id": 42}',
+        downloader=None, userid=None, username=None, custom_words=None, actual_downloader=actual,
+        error_msg=message, task_reference="original",
+    )
+    record, = repo.list_all()
+    assert record.hashes == (digest,) and record.subscription_id == 42 and record.downloader == "qb"
+    assert record.payload["episodes"] == (2,) and record.payload["task_reference"] == "original"
+    assert pending_blocked_tv_scope([record], record.target_key, 1) == (True, frozenset())
+    assert not pending_blocked_tv_scope([record], record.target_key, 2)[0]
+    assert chain.clear_pending_downloads_for_media(context.media_info) == 0
+    assert chain.reconcile_pending_downloads().still_pending == (record,)
+    chain.confirm_pending_download.assert_not_called()
+    chain.download_history_repository.get_by_hashes.assert_not_called()
+    assert repo.list_all() == [record]
+
+
+@pytest.mark.parametrize("entered", [False, True])
+def test_managed_add_distinguishes_admission_from_lost_receipt(monkeypatch, entered):
+    """
+    保护方入场前拒绝可以换源，实际提交后丢失回执则必须保留原任务。
+    """
+    from contextlib import contextmanager
+
+    from app.application.download import protection
+    from app.modules.qbittorrent.qbittorrent import Qbittorrent
+
+    @contextmanager
+    def guard(_effect):
+        """
+        分别在 SDK 提交前和提交后拒绝。
+        """
+        if entered:
+            yield
+        raise protection.DownloadConflict("未确认")
+
+    monkeypatch.setattr(protection, "_guard", guard)
+    server = object.__new__(Qbittorrent)
+    server.qbc = MagicMock()
+    server.qbc.torrents_add.return_value = "Ok."
+    server._category = server._sequentail = server._first_last_piece = False
+    module = _build_downloader_module(QbittorrentModule, server)
+    content, _ = _build_torrent_bytes("Show.S01E01.mkv")
+    with protection.scoped_download_route(protection.DownloadRoute(1, "qb", "primary", 1)):
+        _, task, _, message = module.download(
+            content=content, download_dir=Path("/downloads"), cookie="", downloader="qb",
+        )
+    assert task is None and is_unconfirmed_download_message(message) is entered
+    assert server.qbc.torrents_add.call_count == int(entered)
