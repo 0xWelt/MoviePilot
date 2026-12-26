@@ -19,6 +19,8 @@ from app.application.configuration import (
     get_runtime_settings,
 )
 from app.application.directory import (
+    DirectoryHelper,
+    build_media_download_path,
     specified_download_save_path,
     validate_download_save_path,
 )
@@ -516,6 +518,7 @@ class _PreparedDownload:
     :param download_episodes: 本次下载的集数范围文本，非剧集或无需限制时为 None
     :param site_downloader: 站点配置指定的下载器名称，未指定时为 None
     :param route: 受管提交的实例与修订快照，默认单端不使用
+    :param routed_default: 是否需要在提交前重新确认绑定默认目录与宿主登记仍然一致
     """
 
     torrent: TorrentInfo
@@ -529,6 +532,7 @@ class _PreparedDownload:
     download_episodes: Optional[str]
     site_downloader: Optional[str]
     route: Optional[DownloadRoute] = None
+    routed_default: bool = False
 
 
 class _DownloadResourceOwner(_DownloadOwnerBase):
@@ -1333,6 +1337,47 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
         updated_torrent = context.torrent_info if context.torrent_info is not None else torrent
         return updated_torrent, media, meta
 
+    def _resolve_submission_dir(
+        self,
+        media: MediaInfo | MusicInfo,
+        route: DownloadRoute | None,
+        requested: str | None,
+        save_path: str | None,
+    ) -> tuple[str | None, Path | None, str]:
+        """
+        仅为调用方和事件均未指定路径的受管下载选取绑定目录，不回落到其他实例的默认目录。
+
+        :param media: 资源事件处理后的媒体
+        :param route: 当前核准的下载实例及目录快照
+        :param requested: 调用方原始保存路径
+        :param save_path: 事件处理并校验后的保存路径
+        :return: 存储标识、分类后的目录及错误信息
+        """
+        if route is None or route.media_roots is None or save_path is not None:
+            storage, directory, error = self._resolve_media_download_dir(media_info=media, save_path=save_path)
+            return storage, directory, error
+
+        invalid = "无法核实绑定下载器的媒体目录，请检查下载目录和写入授权"
+        if specified_download_save_path(requested) is not None or not media.type:
+            return None, None, invalid
+        roots = [path for kind, path in route.media_roots if kind == media.type.name]
+        if len(roots) != 1 or not roots[0]:
+            return None, None, invalid
+        root = Path(roots[0])
+        if not root.is_absolute() or root == root.parent or str(root) != roots[0]:
+            return None, None, invalid
+        helper = DirectoryHelper()
+        matches = [
+            entry for entry in helper.get_local_download_dirs()
+            if entry.download_path and Path(entry.download_path) == root and helper.matches_media(entry, media)
+        ]
+        if len(matches) != 1:
+            return None, None, invalid
+        target = build_media_download_path(root, matches[0], media, helper)
+        if ".." in target.parts or not target.is_relative_to(root):
+            return None, None, invalid
+        return "local", target, ""
+
     def _prepare_download_single(
         self,
         *,
@@ -1358,6 +1403,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
             return None, "媒体信息补全失败"
         media = supplemented_media
         context.media_info = media
+        requested_path = save_path
         save_path, event_error = self._apply_resource_download_event(
             context, episodes, channel, source, downloader, save_path, userid, username
         )
@@ -1416,10 +1462,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
             torrent_content
         )
         self._record_music_album_track_keys(context, file_list)
-        storage, download_dir, error_msg = self._resolve_media_download_dir(
-            media_info=media,
-            save_path=save_path,
-        )
+        storage, download_dir, error_msg = self._resolve_submission_dir(media, route, requested_path, save_path)
         if not download_dir or not storage:
             if error_msg == "未找到下载目录":
                 self.messagehelper.put(
@@ -1442,7 +1485,23 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
             download_episodes=download_episodes,
             site_downloader=site_downloader,
             route=route,
+            routed_default=route is not None and route.media_roots is not None and save_path is None,
         ), None
+
+    def _submission_route_matches(self, prepared: _PreparedDownload, route: DownloadRoute | None) -> bool:
+        """
+        等待任务锁期间绑定和宿主目录可独立变化，提交前须同时核实。
+
+        :param prepared: 获取下载任务锁前已解析的下载事实
+        :param route: 锁内重新核准的路由
+        :return: 实例和绑定默认目录是否仍然有效
+        """
+        if route != getattr(prepared, "route", None):
+            return False
+        if route is None or not prepared.routed_default:
+            return True
+        storage, directory, _ = self._resolve_submission_dir(prepared.media, route, None, None)
+        return storage == "local" and directory == prepared.download_dir
 
     def _submit_prepared_download(
         self,
@@ -1515,8 +1574,8 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
                     route = self._resolve_download_route(prepared.torrent, downloader)
                 except DownloadConflict as error:
                     return None, str(error)
-                if route != getattr(prepared, "route", None):
-                    return None, "下载器绑定已变化，请重新选择资源"
+                if not self._submission_route_matches(prepared, route):
+                    return None, "下载器绑定或目录已变化，请重新选择资源"
                 with scoped_download_route(route):
                     if governance and governance.mark_started:
                         governance.mark_started()

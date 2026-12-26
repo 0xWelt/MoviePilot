@@ -3,6 +3,7 @@
 """
 
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,12 +11,14 @@ from unittest.mock import Mock
 import pytest
 
 import app.chain.download.submission as submission
+from app.application.directory import DirectoryHelper, specified_download_save_path
 from app.application.download import protection
 from app.chain.download import DownloadChain
 from app.domain.context import Context, MediaInfo, MusicInfo, TorrentInfo
 from app.domain.metainfo import MetaInfo
 from app.modules.qbittorrent import QbittorrentModule
 from app.modules.qbittorrent.qbittorrent import Qbittorrent
+from app.schemas.system import TransferDirectoryConf
 from app.schemas.types import MediaType
 
 
@@ -128,8 +131,12 @@ def routed_download(qb_download, monkeypatch):
     helper.get_fileinfo_from_torrent_content.return_value = ("", [])
     monkeypatch.setattr(submission, "TorrentHelper", lambda: helper)
     monkeypatch.setattr(submission, "MediaChain", lambda: SimpleNamespace(supplement_tmdb_info=lambda *_: media))
-    monkeypatch.setattr(chain, "_apply_resource_download_event", lambda *_: (None, None))
-    monkeypatch.setattr(chain, "_resolve_media_download_dir", lambda **_: ("local", Path("/downloads"), None))
+    monkeypatch.setattr(chain, "_apply_resource_download_event", lambda *args: (
+        specified_download_save_path(args[5]), None,
+    ))
+    monkeypatch.setattr(chain, "_resolve_media_download_dir", lambda save_path, **_: (
+        "local", Path(save_path or "/downloads"), "",
+    ))
     monkeypatch.setattr(chain, "_apply_resource_submit_event", lambda **_: None)
     route = protection.DownloadRoute(7, "target", "node", 1)
     router = Mock(return_value=route)
@@ -138,18 +145,18 @@ def routed_download(qb_download, monkeypatch):
     monkeypatch.setattr(protection, "_router", None)
     protection.configure_download_guard(enabled=True, guard=guard, router=router)
 
-    def execute(downloader=None):
+    def execute(downloader=None, save_path=None):
         """
         省略实例模拟手动未选下载器，传入实例模拟订阅指定。
         """
         return chain._execute_download_single(
             context, torrent_content=f"magnet:?xt=urn:btih:{torrent_hash}", downloader=downloader,
-            source="subscribe" if downloader else "Manual", return_detail=True,
+            source="subscribe" if downloader else "Manual", save_path=save_path, return_detail=True,
         )
 
     return SimpleNamespace(
         execute=execute, context=context, client=server.qbc, router=router,
-        guard=guard, route=route, digest=torrent_hash,
+        guard=guard, route=route, digest=torrent_hash, chain=chain,
     )
 
 
@@ -189,5 +196,83 @@ def test_routing_rejects_conflicts_before_submit(routed_download, case):
     elif case == "connection":
         routed_download.guard.side_effect = protection.DownloadConflict()
     result, reason = routed_download.execute("other" if case == "request" else None)
+    assert result is None and reason
+    routed_download.client.torrents_add.assert_not_called()
+
+
+@pytest.mark.parametrize("media_type,expected", [(MediaType.MOVIE, "/films"), (MediaType.TV, "/shows")])
+@pytest.mark.parametrize("requested", [None, "target"])
+def test_routing_uses_bound_media_directory(routed_download, monkeypatch, media_type, expected, requested):
+    """
+    手动和订阅的空目录按真实路由和媒体类型选择，宿主优先目录不能覆盖已绑定的根。
+    """
+    routed_download.context.media_info.type = media_type
+    roots = (("MOVIE", "/films"), ("TV", "/shows"))
+    routed_download.router.return_value = replace(routed_download.route, media_roots=roots)
+    directories = [TransferDirectoryConf(storage="local", download_path="/downloads")]
+    directories.extend(TransferDirectoryConf(storage="local", download_path=path, media_type=MediaType[kind].value)
+                       for kind, path in roots)
+    monkeypatch.setattr(DirectoryHelper, "get_dirs", staticmethod(lambda: directories))
+
+    result, _ = routed_download.execute(requested, " ")
+
+    assert result == routed_download.digest
+    assert routed_download.client.torrents_add.call_args.kwargs["save_path"] == expected
+    assert routed_download.guard.call_args.args[0].paths == (expected,)
+
+
+@pytest.mark.parametrize("event_path", [None, "/event"])
+def test_routing_keeps_selected_path(routed_download, monkeypatch, event_path):
+    """
+    绑定没有可用默认值时，调用方或事件指定的有效目录仍交给原有准入检查。
+    """
+    routed_download.router.return_value = replace(routed_download.route, media_roots=())
+    if event_path:
+        monkeypatch.setattr(routed_download.chain, "_apply_resource_download_event", lambda *_: (event_path, None))
+
+    result, _ = routed_download.execute(save_path=None if event_path else "/chosen")
+
+    assert result == routed_download.digest
+    assert routed_download.client.torrents_add.call_args.kwargs["save_path"] == (event_path or "/chosen")
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "other", "duplicate", "unlisted", "ambiguous", "changed", "cleared", "remote", "escape", "relative", "revoked",
+])
+def test_routing_rejects_unproven_media_directory(routed_download, monkeypatch, case):
+    """
+    目录缺失、不适用、不唯一、事件清空原选项或提交前目录改变均不得回退或加种。
+    """
+    roots = (("MOVIE", "/films"),)
+    directories = [TransferDirectoryConf(storage="local", download_path="/films", media_type=MediaType.MOVIE.value)]
+    if case == "missing":
+        roots = ()
+    elif case == "other":
+        directories[0].media_type = MediaType.TV.value
+    elif case == "duplicate":
+        roots *= 2
+    elif case == "unlisted":
+        directories.clear()
+    elif case == "ambiguous":
+        directories *= 2
+    elif case == "remote":
+        directories[0].storage = "remote"
+    elif case == "relative":
+        directories[0].download_path = "films"
+        roots = (("MOVIE", "films"),)
+    elif case == "escape":
+        monkeypatch.setattr(submission, "build_media_download_path", lambda *_: Path("/films/../outside"))
+    elif case == "revoked":
+        monkeypatch.setattr(routed_download.chain, "_apply_resource_submit_event", lambda **_: directories.clear())
+    elif case == "cleared":
+        monkeypatch.setattr(routed_download.chain, "_apply_resource_download_event", lambda *_: (None, None))
+    monkeypatch.setattr(DirectoryHelper, "get_dirs", staticmethod(lambda: directories))
+    route = replace(routed_download.route, media_roots=roots)
+    routed_download.router.return_value = route
+    if case == "changed":
+        routed_download.router.side_effect = [route, replace(route, media_roots=(("MOVIE", "/other"),))]
+
+    result, reason = routed_download.execute(save_path="/chosen" if case == "cleared" else None)
+
     assert result is None and reason
     routed_download.client.torrents_add.assert_not_called()

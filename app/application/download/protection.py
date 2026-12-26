@@ -24,12 +24,14 @@ class DownloadRoute:
     :param downloader: 宿主唯一查找名称
     :param instance_key: 绑定的稳定实例标识
     :param revision: 核准时的绑定修订
+    :param media_roots: 同一绑定核准的媒体类型名与本地根目录对。None 沿用宿主默认，空元组禁止默认选目录
     """
 
     site_id: int
     downloader: str
     instance_key: str
     revision: int
+    media_roots: tuple[tuple[str, str], ...] | None = field(default=None, repr=False)
 
 
 Origin = tuple[str, str, int]
