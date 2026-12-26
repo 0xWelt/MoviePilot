@@ -8,6 +8,7 @@ from typing import Any
 
 from app.application.configuration import get_configured_system_config
 from app.application.directory import DirectoryHelper, validate_download_save_path
+from app.application.download.protection import protect_download, protection_enabled
 from app.application.download.validation import validate_torrent_hash
 from app.domain.classification.validation import validate_classification_category_path
 from app.domain.meta.metabase import MetaBase
@@ -301,11 +302,12 @@ def _rename_qb_root(chain: Any, downloader: str, hash_value: str, old_name: str,
     if client is None:
         return False
     try:
-        client.torrents_rename_folder(
-            torrent_hash=hash_value,
-            old_path=old_name,
-            new_path=new_name,
-        )
+        with protect_download("rename", client, hash_value, paths=(old_name, new_name), downloader=downloader):
+            client.torrents_rename_folder(
+                torrent_hash=hash_value,
+                old_path=old_name,
+                new_path=new_name,
+            )
         return True
     except Exception:
         return False
@@ -391,6 +393,12 @@ def organize_existing_source(hash_value: str, request: Any, chain: Any, media_ch
         )
         if not expected:
             raise ValueError("任务路径或识别计划已变化，请重新预览后确认")
+        with protect_download(
+            "organize", hashes=hash_value, downloader=downloader,
+            paths=(current.as_posix(), target_text, current_root_name or "", proposed_root_name or ""),
+        ):
+            # 整体预检只拒绝已知冲突，每次实际提交仍须按当时的连接和路径单独预占。
+            pass
         if rename_required:
             if current_root_name is None or proposed_root_name is None:
                 raise ValueError("根目录重命名计划不完整，请重新预览")
@@ -412,8 +420,10 @@ def organize_existing_source(hash_value: str, request: Any, chain: Any, media_ch
             relocated = bool(result.get("save_path"))
             if not relocated:
                 if renamed:
-                    if current_root_name is None or proposed_root_name is None:
-                        raise ValueError("根目录重命名计划不完整，无法自动回滚")
+                    if protection_enabled():
+                        raise ValueError("已提交根目录重命名，保存位置尚未确认，请核对任务状态")
+                    # 只有上述完整的两项名称经下载器确认后才会设置 renamed。
+                    assert current_root_name is not None and proposed_root_name is not None
                     rolled_back = _rename_qb_root(
                         chain,
                         downloader,

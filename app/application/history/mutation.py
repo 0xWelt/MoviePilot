@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
+from app.application.download.protection import DownloadConflict, protect_download
 from app.application.storage import StorageSnapshot, storage_module_invocation
 from app.application.transfer.execution import (
     TransferExecutionRepository,
@@ -309,6 +310,36 @@ class TransferHistoryMutationCommand:
                 history="not_found",
                 message="记录不存在",
             )
+        if not delete_source:
+            return self._delete_record(history_id, history, delete_source, delete_destination)
+        source = self._file_item_payload(history.src_fileitem)
+        try:
+            with protect_download(
+                "delete_source",
+                hashes=history.download_hash or (),
+                paths=(str((source or {}).get("path") or history.src or ""),),
+                storage=str((source or {}).get("storage") or history.src_storage or "local"),
+                downloader=getattr(history, "downloader", None),
+            ):
+                return self._delete_record(history_id, history, delete_source, delete_destination)
+        except DownloadConflict:
+            return TransferHistoryDeleteResult(
+                source=TransferHistoryDeleteStep(status="failed", message="下载源文件受保护"),
+                destination=TransferHistoryDeleteStep(status="not_requested"),
+                history="retained",
+                message="下载源文件受保护，已保留整理记录",
+            )
+
+    def _delete_record(
+        self,
+        history_id: int,
+        history: TransferHistoryMutationRecord,
+        delete_source: bool,
+        delete_destination: bool,
+    ) -> TransferHistoryDeleteResult:
+        """
+        对已经准入的记录执行原有恢复检查、文件清理和历史结算。
+        """
         if history.transfer_task_id:
             settlement_revision = history.transfer_settlement_revision
             if not settlement_revision:

@@ -6,7 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.application.download.tasks import DownloadTaskService
+from app.application.download import protection
+from app.application.download.tasks import DownloadTaskMutationService, DownloadTaskService
 from app.application.history import DownloadHistorySnapshot
 from app.chain.base import ChainBase
 from app.runtime.locks import downloader_task_locks
@@ -165,3 +166,37 @@ def test_owned_tasks_use_internal_binding_and_exact_downloader(history_retained)
     assert service.downloading(owner_identity="different-account") == []
     tasks = [("first", "other"), ("first", "shared"), ("second", "shared")]
     assert seen == [("account-before-rename", tasks), ("different-account", tasks)]
+
+
+def test_protected_category_rejects_ambiguous_hash(monkeypatch):
+    """
+    两端同哈希时不能凭返回顺序移动任务。
+    """
+    monkeypatch.setattr(protection, "_guard", Mock())
+    update = Mock()
+    service = DownloadTaskMutationService(
+        list_torrents=Mock(return_value=[DownloaderTorrent(downloader=name) for name in ("a", "b")]),
+        set_tags=Mock(), set_downloading=Mock(), update_torrent=update,
+    )
+    with pytest.raises(ValueError, match="唯一"):
+        service.update(hash_value="a" * 40, category="test")
+    update.assert_not_called()
+
+
+def test_protected_legacy_controls_require_one_owner(monkeypatch):
+    """
+    未传实例的启动和删除请求在唯一匹配时兼容，歧义或空结果不回落。
+    """
+    monkeypatch.setattr(protection, "_guard", Mock())
+    clients = [DownloaderTorrent(downloader=name) for name in ("one", "two")]
+    start, remove = Mock(return_value=True), Mock(return_value=True)
+    service = DownloadTaskService(lambda **_: clients, Mock(), start, Mock(), remove)
+    assert not service.set_downloading("id", "start")
+    assert not service.remove_downloading("id")
+    start.assert_not_called()
+    remove.assert_not_called()
+    clients.pop()
+    assert service.remove_downloading("id")
+    remove.assert_called_once_with(hashs=["id"], downloader="one")
+    clients.clear()
+    assert not service.remove_downloading("id")

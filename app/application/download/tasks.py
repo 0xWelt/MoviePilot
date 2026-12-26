@@ -5,6 +5,7 @@
 from typing import Any, Callable, List, Optional
 
 from app.application.directory import validate_download_save_path
+from app.application.download.protection import protection_enabled
 from app.application.download.validation import validate_torrent_hash
 from app.application.history import DownloadHistorySnapshot
 from app.schemas.transfer import DownloaderTorrent, DownloadTaskMedia
@@ -126,6 +127,10 @@ class DownloadTaskService:
         按 start/stop 操作控制单个下载任务。
         """
         if operation == "start":
+            if protection_enabled() and not name:
+                name = self._unique_downloader(hash_str)
+                if not name:
+                    return False
             return self._start_torrents(hashs=[hash_str], downloader=name)
         if operation == "stop":
             return self._stop_torrents(hashs=[hash_str], downloader=name)
@@ -139,7 +144,18 @@ class DownloadTaskService:
         """
         删除单个下载任务。
         """
+        if protection_enabled() and not name:
+            name = self._unique_downloader(hash_str)
+            if not name:
+                return False
         return self._remove_torrents(hashs=[hash_str], downloader=name)
+
+    def _unique_downloader(self, hash_str: str) -> Optional[str]:
+        """
+        兼容未传实例的请求，只有唯一匹配时才提交给执行端再次核实。
+        """
+        tasks = self._list_torrents(hashs=[hash_str], include_all_tags=True)
+        return tasks[0].downloader if tasks and len(tasks) == 1 else None
 
 
 class DownloadTaskMutationService:
@@ -228,6 +244,8 @@ class DownloadTaskMutationService:
                 )
                 or []
             )
+            if protection_enabled() and len(torrents) != 1:
+                raise ValueError("无法唯一定位下载任务，请指定下载器")
             resolved_downloader = getattr(torrents[0], "downloader", None) if torrents else None
         if not resolved_downloader:
             raise ValueError("未找到下载任务或下载器不可用")

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
+from app.application.download.protection import DownloadConflict
 from app.domain import torrent as torrent_rules
 from app.domain.metainfo import MetaInfo
 from app.foundation import size as size_tools
@@ -229,6 +230,10 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
                 )
                 return result
 
+        except DownloadConflict:
+            # 预占未通过时没有新标签可删，结果不明时保留现场供对账。
+            temporary_tag_cleaned = True
+            return None, None, None, "下载任务存在资源冲突，暂未确认受理"
         finally:
             # qBittorrent 可能在添加或查询链路中途失败，仍需清理已注册的临时标签。
             if not temporary_tag_cleaned:

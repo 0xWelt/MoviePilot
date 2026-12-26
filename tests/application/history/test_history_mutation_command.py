@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.application.download import protection
 from app.application.history import (
     DownloadHistoryMutationCommand,
     TransferHistoryMutationCommand,
@@ -458,3 +459,23 @@ def test_transfer_delete_treats_missing_requested_file_as_completed():
     assert result.source.status == "already_missing"
     assert result.destination.status == "already_missing"
     dependencies["delete_media_file"].assert_not_called()
+
+
+def test_protected_source_without_hash_precedes_all_cleanup(monkeypatch):
+    """
+    无哈希的路径引用也要先核实，禁止先删除旧目标或丢弃恢复凭证。
+    """
+    history = _history()
+    history.download_hash = None
+    history.transfer_task_id = "pending"
+    history.transfer_settlement_revision = 1
+    command, deps = _transfer_command(history=history)
+    guard = Mock(side_effect=protection.DownloadConflict())
+    monkeypatch.setattr(protection, "_guard", guard)
+    result = command.delete(7, delete_source=True, delete_destination=True)
+    assert result.history == "retained" and result.source.status == "failed"
+    assert guard.call_args.args[0].paths == (history.src,)
+    deps["delete_media_file"].assert_not_called()
+    deps["publish_download_file_deleted"].assert_not_called()
+    assert not deps["transfer_execution_repository"].mock_calls
+    deps["unit_of_work"].commit.assert_not_called()

@@ -13,7 +13,9 @@ from packaging.version import InvalidVersion, Version
 from qbittorrentapi import TorrentDictionary, TorrentFilesList
 from qbittorrentapi.client import Client
 from qbittorrentapi.transfer import TransferInfoDictionary
+from torrentool.torrent import Torrent
 
+from app.application.download.protection import DownloadConflict, protect_download, protection_enabled
 from app.domain import torrent as torrent_rules
 from app.foundation import url as url_tools
 from app.runtime.log import logger
@@ -26,6 +28,26 @@ _TORRENT_TAG_CLEANUP_RETRY_INTERVAL = 1
 _DOWNLOADER_CONNECT_TIMEOUT_SECONDS = 3
 # 响应读取最多等待 60 秒，兼顾大批量任务查询。
 _DOWNLOADER_READ_TIMEOUT_SECONDS = 60
+
+
+def _addition_resources(content: Union[str, bytes], save_path: Optional[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """
+    仅向保护方提供任务别名、保存位置与相对文件名。未知清单须由执行方隔离。
+
+    :param content: 原始种子或下载链接，不向保护方传递链接和原文
+    :param save_path: 下载器实际请求的保存根，缺省用空字符串标记
+    :return: 全部可解析哈希和以保存根开头的路径序列
+    """
+    if not protection_enabled():
+        return (), ()
+    hashes = tuple(sorted(torrent_rules.download_hashes(content)))
+    paths = (save_path or "",)
+    if isinstance(content, bytes) and not torrent_rules.is_magnet_link(content):
+        try:
+            paths += tuple(item.name for item in Torrent.from_string(content).files)
+        except Exception:
+            raise DownloadConflict("无法确认新增任务文件范围") from None
+    return hashes, paths
 
 
 class Qbittorrent:
@@ -218,7 +240,8 @@ class Qbittorrent:
             preferences = qbt.app_preferences() or {}
             if isinstance(preferences, dict) and preferences.get("incomplete_files_ext") is enabled:
                 return
-            qbt.app_set_preferences({"incomplete_files_ext": enabled})
+            with protect_download("suffix", qbt):
+                qbt.app_set_preferences({"incomplete_files_ext": enabled})
             action = "开启" if enabled else "关闭"
             logger.info(f"已{action} qbittorrent 未完成文件追加 .!qB 后缀")
         except Exception as err:
@@ -489,7 +512,9 @@ class Qbittorrent:
         if not self._force_resume:
             return False
         try:
-            self.qbc.torrents_set_force_start(enable=True, torrent_hashes=ids)
+            client = self.qbc
+            with protect_download("force_start", client, ids):
+                client.torrents_set_force_start(enable=True, torrent_hashes=ids)
             return True
         except Exception as err:
             logger.error(f"设置强制作种出错：{str(err)}")
@@ -598,23 +623,30 @@ class Qbittorrent:
         if kwargs.get("is_skip_checking") is not None:
             kwargs.setdefault("seedMode", kwargs["is_skip_checking"])
         try:
-            cookie_to_use = cookie
-            if urls and cookie and not torrent_rules.is_magnet_link(urls):
-                if self.__sync_download_cookies(url=urls, cookie_header=cookie):
-                    cookie_to_use = None
+            client = self.qbc
+            hashes, paths = _addition_resources(content, save_path)
+            with protect_download("add", client, hashes, paths=paths, category=category):
+                cookie_to_use = cookie
+                if urls and cookie and not torrent_rules.is_magnet_link(urls):
+                    if self.__sync_download_cookies(url=urls, cookie_header=cookie):
+                        cookie_to_use = None
 
-            qbc_ret = self.qbc.torrents_add(urls=urls,
-                                            torrent_files=torrent_files,
-                                            save_path=save_path,
-                                            is_paused=is_paused,
-                                            tags=tags,
-                                            use_auto_torrent_management=is_auto,
-                                            is_sequential_download=self._sequentail,
-                                            is_first_last_piece_priority=self._first_last_piece,
-                                            cookie=cookie_to_use,
-                                            category=category,
-                                            **kwargs)
-            return self.__parse_add_torrent_response(qbc_ret)
+                qbc_ret = client.torrents_add(
+                    urls=urls,
+                    torrent_files=torrent_files,
+                    save_path=save_path,
+                    is_paused=is_paused,
+                    tags=tags,
+                    use_auto_torrent_management=is_auto,
+                    is_sequential_download=self._sequentail,
+                    is_first_last_piece_priority=self._first_last_piece,
+                    cookie=cookie_to_use,
+                    category=category,
+                    **kwargs,
+                )
+                return self.__parse_add_torrent_response(qbc_ret)
+        except DownloadConflict:
+            raise
         except Exception as err:
             logger.error(f"添加种子出错：{str(err)}")
             return False, []
@@ -629,7 +661,9 @@ class Qbittorrent:
         if not self.qbc:
             return False
         try:
-            self.qbc.torrents_resume(torrent_hashes=ids)
+            client = self.qbc
+            with protect_download("start", client, ids):
+                client.torrents_resume(torrent_hashes=ids)
             return True
         except Exception as err:
             logger.error(f"启动种子出错：{str(err)}")
@@ -664,7 +698,9 @@ class Qbittorrent:
         if not ids:
             return False
         try:
-            self.qbc.torrents_delete(delete_files=delete_file, torrent_hashes=ids)
+            client = self.qbc
+            with protect_download("delete" if delete_file else "detach", client, ids):
+                client.torrents_delete(delete_files=delete_file, torrent_hashes=ids)
             return True
         except Exception as err:
             logger.error(f"删除种子出错：{str(err)}")
@@ -708,9 +744,13 @@ class Qbittorrent:
         if not kwargs.get("torrent_hash") or not kwargs.get("file_ids"):
             return False
         try:
-            self.qbc.torrents_file_priority(torrent_hash=kwargs.get("torrent_hash"),
-                                            file_ids=kwargs.get("file_ids"),
-                                            priority=kwargs.get("priority"))
+            client = self.qbc
+            with protect_download("selection", client, str(kwargs["torrent_hash"])):
+                client.torrents_file_priority(
+                    torrent_hash=kwargs.get("torrent_hash"),
+                    file_ids=kwargs.get("file_ids"),
+                    priority=kwargs.get("priority"),
+                )
             return True
         except Exception as err:
             logger.error(f"设置种子文件状态出错：{str(err)}")
@@ -779,7 +819,9 @@ class Qbittorrent:
         if not self.qbc:
             return False
         try:
-            self.qbc.torrents_recheck(torrent_hashes=ids)
+            client = self.qbc
+            with protect_download("recheck", client, ids):
+                client.torrents_recheck(torrent_hashes=ids)
             return True
         except Exception as err:
             logger.error(f"重新校验种子出错：{str(err)}")
@@ -848,7 +890,9 @@ class Qbittorrent:
         if not self.qbc or not hash_string or not location:
             return False
         try:
-            self.qbc.torrents_set_location(location=location, torrent_hashes=hash_string)
+            client = self.qbc
+            with protect_download("relocate", client, hash_string, paths=(location,)):
+                client.torrents_set_location(location=location, torrent_hashes=hash_string)
             return True
         except Exception as err:
             logger.error(f"设置种子保存目录出错：{str(err)}")
@@ -865,7 +909,9 @@ class Qbittorrent:
         if not self.qbc or not hash_string:
             return False
         try:
-            self.qbc.torrents_set_category(category=category or "", torrent_hashes=hash_string)
+            client = self.qbc
+            with protect_download("category", client, hash_string, category=category):
+                client.torrents_set_category(category=category or "", torrent_hashes=hash_string)
             return True
         except Exception as err:
             logger.error(f"设置种子分类出错：{str(err)}")

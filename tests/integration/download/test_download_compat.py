@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+from app.application.download import protection
 from app.chain.base import ChainBase
 
 # 包根通过 __getattr__ 惰性保留旧导入，Pylint 无法静态解析该符号。
@@ -198,5 +199,19 @@ def test_download_file_deleted_ignores_incomplete_or_missing_tasks(
         chain.list_torrents.assert_called_once_with(hashs=["missing-hash"])
     else:
         chain.list_torrents.assert_not_called()
+    chain.remove_torrents.assert_not_called()
+    chain.eventmanager.send_event.assert_not_called()
+
+
+def test_protection_no_legacy_fanout(monkeypatch):
+    """
+    启用保护时无实例的旧事件不能跨端删任务或发布伪成功。
+    """
+    monkeypatch.setattr(protection, "_guard", MagicMock())
+    chain = DownloadChain.__new__(DownloadChain)
+    chain.list_torrents = MagicMock()
+    chain.remove_torrents = MagicMock()
+    chain.eventmanager = MagicMock()
+    chain.download_file_deleted(Event(EventType.DownloadFileDeleted, {"hash": "shared"}))
     chain.remove_torrents.assert_not_called()
     chain.eventmanager.send_event.assert_not_called()

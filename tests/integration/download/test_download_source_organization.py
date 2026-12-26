@@ -4,6 +4,7 @@
 
 import importlib.util
 import sys
+from contextlib import nullcontext
 from enum import Enum
 from pathlib import Path
 from types import ModuleType
@@ -11,6 +12,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import pytest
+
+from app.application.download import protection
 
 
 class MediaType(str, Enum):
@@ -393,3 +396,42 @@ def test_windows_downloader_paths_are_parsed_by_path_style(source_context) -> No
     assert result["current_save_path"] == "D:/Downloads"
     assert result["target_save_path"] == "D:/Downloads/Album/Compilation"
     assert result["current_root_name"] == folder
+
+
+def test_protected_rename_stops_before_either_request(source_context, monkeypatch):
+    """
+    根目录改名冲突时不能提交改名和后续迁移。
+    """
+    guard = Mock(side_effect=[nullcontext(), protection.DownloadConflict()])
+    monkeypatch.setattr(protection, "_guard", guard)
+    plan = _preview(source_context)
+    guard.assert_not_called()
+    request = source_context.request
+    request.execute = True
+    request.expected_current_path = plan["current_save_path"]
+    request.expected_target_path = plan["target_save_path"]
+    request.expected_content_path = plan["current_content_path"]
+    request.expected_root_name = plan["proposed_root_name"]
+    with pytest.raises(ValueError, match="重命名"):
+        _preview(source_context)
+    assert [entry.args[0].action for entry in guard.call_args_list] == ["organize", "rename"]
+    source_context.qbc.torrents_rename_folder.assert_not_called()
+    source_context.chain.update_torrent.assert_not_called()
+
+
+def test_guarded_uncertain_relocation_never_reverses_rename(source_context, monkeypatch):
+    """
+    受保护的异步迁移结果不明时保留原请求证据，不盲目反向改名。
+    """
+    monkeypatch.setattr(protection, "_guard", lambda _: nullcontext())
+    plan = _preview(source_context)
+    request = source_context.request
+    request.execute = True
+    request.expected_current_path = plan["current_save_path"]
+    request.expected_target_path = plan["target_save_path"]
+    request.expected_content_path = plan["current_content_path"]
+    request.expected_root_name = plan["proposed_root_name"]
+    source_context.chain.update_torrent.return_value = {"save_path": False}
+    with pytest.raises(ValueError, match="尚未确认"):
+        _preview(source_context)
+    source_context.qbc.torrents_rename_folder.assert_called_once()

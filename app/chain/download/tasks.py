@@ -4,6 +4,7 @@
 
 from typing import Any, List, Optional, Union
 
+from app.application.download.protection import protection_enabled
 from app.application.download.tasks import DownloadTaskService
 from app.chain.download.contract import _DownloadOwnerBase
 from app.foundation import size as size_tools
@@ -131,6 +132,9 @@ class DownloadTaskOwner(_DownloadOwnerBase):
         event_data = event.event_data if isinstance(event.event_data, dict) else {}
         hash_str = event_data.get("hash")
         if not hash_str:
+            return
+        # 旧事件只有哈希和路径，无法证明实例归属，不能据此联删或广播成功。
+        if protection_enabled():
             return
         logger.warn(f"检测到下载源文件被删除，删除下载任务（不含文件）：{hash_str}")
         torrents: List[_SchemaDownloaderTorrent] = self.list_torrents(hashs=[hash_str]) or []

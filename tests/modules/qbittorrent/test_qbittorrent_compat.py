@@ -5,10 +5,14 @@
 import importlib.util
 import sys
 import types
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
+import pytest
+
+from app.application.download import protection
 from app.domain.torrent import (
     ConfirmedSelection,
     ExistingTaskFile,
@@ -1095,3 +1099,59 @@ def test_set_speed_limit_allows_single_direction_limit():
     assert downloader.set_speed_limit(download_limit=1024)
     assert fake_client.transfer.download_limit == 1024 * 1024
     assert fake_client.transfer.upload_limit == 0
+
+
+def test_guard_rejects_before_client_changes(monkeypatch):
+    """
+    未就绪时保护写入、重校验和隐式后缀变更，暂停和纯限速仍可用。
+    """
+    monkeypatch.setattr(protection, "_guard", None)
+    protection.configure_download_guard(enabled=True)
+    client = Mock()
+    client.app_preferences.return_value = {"incomplete_files_ext": False}
+    with patch.object(qbittorrent_module.qbittorrentapi, "Client", return_value=client):
+        server = Qbittorrent(host="http://localhost", port=8080, force_resume=True)
+    client.app_set_preferences.assert_not_called()
+    client.reset_mock()
+    assert not server.start_torrents(["x"])
+    assert not server.torrents_set_force_start("x")
+    assert not server.delete_torrents(True, "x")
+    assert not server.delete_torrents(False, "x")
+    assert not server.set_torrent_location("x", "/new")
+    assert not server.set_torrent_category("x", "test")
+    assert not server.recheck_torrents("x")
+    assert not server.set_files(torrent_hash="x", file_ids=[1], priority=1)
+    with pytest.raises(protection.DownloadConflict):
+        server.add_torrent(content="https://example.invalid/demo.torrent")
+    assert not client.mock_calls
+    assert server.stop_torrents("x")
+    assert server.change_torrent("x", upload_limit=1024)
+
+
+def test_guard_covers_actual_connection_and_request(monkeypatch):
+    """
+    模拟重连替换默认客户端，校验预占和实际请求仍为同一实例。
+    """
+    client = Mock()
+    replacement = MagicMock()
+    server = object.__new__(Qbittorrent)
+    server.qbc = client
+    calls = []
+
+    @contextmanager
+    def authorize(effect):
+        """
+        保存调用目标，模拟保护期间客户端发生替换。
+        """
+        assert effect.client is client
+        assert effect.action == "delete" and effect.hashes == ("abc", "def")
+        server.qbc = replacement
+        calls.append("enter")
+        yield
+        calls.append("exit")
+
+    monkeypatch.setattr(protection, "_guard", authorize)
+    client.torrents_delete.side_effect = lambda **kwargs: calls.append(kwargs)
+    assert server.delete_torrents(True, ["abc", "def"])
+    assert calls == ["enter", {"delete_files": True, "torrent_hashes": ["abc", "def"]}, "exit"]
+    replacement.torrents_delete.assert_not_called()
