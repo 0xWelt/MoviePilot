@@ -200,3 +200,75 @@ def test_protected_legacy_controls_require_one_owner(monkeypatch):
     remove.assert_called_once_with(hashs=["id"], downloader="one")
     clients.clear()
     assert not service.remove_downloading("id")
+
+
+@pytest.mark.parametrize("method", ["get", "patch"])
+@pytest.mark.parametrize("case,expected", [
+    ("both", None), ("failed", None), ("invalid", None), ("missing", None), ("empty", None),
+    ("unique", "B"), ("explicit", "B"), ("unprotected", "A"),
+])
+def test_pause_resolves_only_complete_unique_queries(monkeypatch, method, case, expected):
+    """
+    覆盖原生暂停和高级更新的真实路由、任务服务、模块与包装器。替换权限、配置和 SDK 边界。
+    """
+    import inspect
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.endpoints import download as endpoint
+    from app.application import service
+    from app.chain.download.facade import DownloadChain
+    from app.modules.qbittorrent import QbittorrentModule
+    from app.modules.qbittorrent.qbittorrent import Qbittorrent
+    from app.schemas.system import DownloaderConf
+
+    digest = "a" * 40
+    if case == "unprotected" and method == "patch":
+        expected = "B"
+    configs = [DownloaderConf(name=name, type="qbittorrent", enabled=True) for name in ("A", "B")]
+    monkeypatch.setattr(service, "_config_loader", lambda *_: configs)
+    monkeypatch.setattr(protection, "_guard", None if case == "unprotected" else Mock(side_effect=AssertionError))
+    module = object.__new__(QbittorrentModule)
+    servers = {}
+    for name in ("A", "B"):
+        server = object.__new__(Qbittorrent)
+        server.qbc = Mock()
+        present = case != "empty" and (name == "B" or case in {"both", "explicit"})
+        server.qbc.torrents_info.return_value = [
+            dict(hash=digest, name="demo.mkv", save_path="/data", content_path="/data/demo.mkv",
+                 state="downloading", total_size=4, progress=0.5, upspeed=0)
+        ] if present else []
+        servers[name] = server
+    if case in {"failed", "explicit"}:
+        servers["A"].qbc.torrents_info.side_effect = TimeoutError()
+    if case == "invalid":
+        servers["A"].qbc.torrents_info.return_value = None
+    module._instances = {"B": servers["B"]} if case == "missing" else servers
+    monkeypatch.setattr(module, "get_default_config_name", lambda: "A")
+    monkeypatch.setattr(module, "normalize_return_path", lambda path, _: str(path))
+    chain = object.__new__(DownloadChain)
+    chain.download_history_repository = Mock()
+    chain.run_module = lambda operation, **kwargs: getattr(module, operation)(**kwargs)
+    monkeypatch.setattr(endpoint, "DownloadChain", lambda: chain)
+    app = FastAPI()
+    app.include_router(endpoint.router, prefix="/download")
+    for handler in (endpoint.stop, endpoint.update_task):
+        app.dependency_overrides[inspect.signature(handler).parameters["_"].default.dependency] = lambda: None
+    with TestClient(app) as client:
+        if method == "get":
+            response = client.get(f"/download/stop/{digest}", params={"name": "B"} if case == "explicit" else {})
+        else:
+            payload = {"action": "stop"}
+            if case == "explicit":
+                payload["downloader"] = "B"
+            response = client.patch(f"/download/{digest}", json=payload)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["success"] is (expected is not None)
+    if expected is None:
+        assert "下载器" in result["message"]
+    for name, server in servers.items():
+        assert server.qbc.torrents_pause.call_count == int(name == expected)
+        if case == "explicit" or (case == "unprotected" and method == "get"):
+            server.qbc.torrents_info.assert_not_called()

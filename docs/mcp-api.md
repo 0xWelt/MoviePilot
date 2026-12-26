@@ -12,6 +12,10 @@
 - 读取配置和编辑站点需要 `manage.site`。搜索、订阅和工作流中的站点选择器对无站点管理权限的账号只返回编号、名称和启用状态。
 - 只有超级管理员能读取站点 Cookie、API Key、Token 和 RSS 地址。受托管理员编辑站点时，留空这些字段会保留原值。变更已有站点的协议、主机或端口需由超级管理员操作。
 
+开启多下载器保护时，网页暂停任务可在 `GET /api/v1/download/stop/{hashString}` 指定 `name`，或在
+`PATCH /api/v1/download/{hashString}` 提交 `action=stop` 和 `downloader`。省略目标时必须能查询全部启用的下载器，
+且只能有一个任务匹配。若查询不完整或同一哈希出现在多个下载器，请先核对任务，再明确选择下载器。
+
 ### 共享订阅图片域名
 
 `subscription.popular`（`GET /api/v1/subscribe/popular`）和 `subscription.shares`

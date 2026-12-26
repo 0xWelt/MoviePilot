@@ -2,7 +2,7 @@
 下载任务及其文件副作用的同步准入边界。
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, MutableSequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -36,6 +36,44 @@ Origin = tuple[str, str, int]
 DownloadRouter = Callable[[int, tuple[Origin, ...]], DownloadRoute]
 _router: Optional[DownloadRouter] = None
 _route: ContextVar[Optional[DownloadRoute]] = ContextVar("download_route", default=None)
+_pause_query: ContextVar[Optional[set[str]]] = ContextVar("pause_query", default=None)
+
+
+@contextmanager
+def pause_query() -> Iterator[set[str]]:
+    """
+    仅在未指定实例的受保护暂停查询中收集成功查询的下载器，防止部分列表被当作唯一结果。
+
+    :return: 本次成功应答的下载器名称集合
+    """
+    names: set[str] = set()
+    token = _pause_query.set(names)
+    try:
+        yield names
+    finally:
+        _pause_query.reset(token)
+
+
+def invalid_pause_response(torrents: object) -> bool:
+    """
+    暂停定位时，在包装器把空值归一成空列表之前识别异常响应。
+
+    :param torrents: 下载器返回的任务集合
+    :return: 本次暂停查询是否收到非列表响应
+    """
+    return _pause_query.get() is not None and not isinstance(torrents, MutableSequence)
+
+
+def record_pause_query(name: Optional[str], failed: bool) -> None:
+    """
+    在完成目标哈希查询后记录该实例，空列表也代表成功查询。
+
+    :param name: 本次查询使用的下载器名称
+    :param failed: 是否查询失败
+    """
+    names = _pause_query.get()
+    if names is not None and name and failed is False:
+        names.add(name)
 
 
 @dataclass(frozen=True, slots=True)

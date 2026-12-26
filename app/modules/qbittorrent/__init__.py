@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
-from app.application.download.protection import DownloadConflict
+from app.application.download.protection import DownloadConflict, record_pause_query
 from app.domain import torrent as torrent_rules
 from app.domain.metainfo import MetaInfo
 from app.foundation import size as size_tools
@@ -760,10 +760,11 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
 
         if hashs:
             for name, server in servers.items():
-                torrents, _ = server.get_torrents(ids=hashs, tags=query_tags) or []
+                torrents, failed = server.get_torrents(ids=hashs, tags=query_tags) or []
                 try:
                     for torrent_info in torrents:
                         ret_torrents.append(__build_torrent(name, torrent_info))
+                    record_pause_query(name, failed)
                 finally:
                     torrents.clear()
                     del torrents

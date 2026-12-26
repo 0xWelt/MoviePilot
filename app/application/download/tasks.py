@@ -5,11 +5,41 @@
 from typing import Any, Callable, List, Optional
 
 from app.application.directory import validate_download_save_path
-from app.application.download.protection import protection_enabled
+from app.application.download.protection import pause_query, protection_enabled
 from app.application.download.validation import validate_torrent_hash
 from app.application.history import DownloadHistorySnapshot
+from app.application.service import get_service_configs
+from app.schemas.system import DownloaderConf
 from app.schemas.transfer import DownloaderTorrent, DownloadTaskMedia
-from app.schemas.types import TorrentStatus
+from app.schemas.types import SystemConfigKey, TorrentStatus
+
+
+def _unique_downloader(
+    list_torrents: Callable[..., list[Any]], hash_str: str, *, pause: bool = False,
+) -> Optional[str]:
+    """
+    兼容未指定实例的请求。受保护暂停没有后续写入复核，必须先确认所有启用实例均已应答。
+
+    :param list_torrents: 下载任务列表查询入口
+    :param hash_str: 请求中指定的任务哈希
+    :param pause: 暂停前额外核对查询覆盖范围
+    :return: 唯一命中的下载器名称，无法确认时返回空值
+    """
+    if not pause:
+        tasks = list_torrents(hashs=[hash_str], include_all_tags=True)
+        return tasks[0].downloader if tasks and len(tasks) == 1 else None
+    try:
+        configs = get_service_configs(SystemConfigKey.Downloaders, DownloaderConf)
+        names = [item.name for item in configs if item.enabled]
+        with pause_query() as queried:
+            tasks = list_torrents(hashs=[hash_str], include_all_tags=True)
+        if len(names) < 2 or len(names) != len(queried) or set(names) != queried:
+            return None
+        if tasks and len(tasks) == 1 and tasks[0].hash.lower() == hash_str.lower():
+            return tasks[0].downloader if tasks[0].downloader in queried else None
+    except Exception:
+        return None
+    return None
 
 
 class DownloadTaskService:
@@ -126,11 +156,11 @@ class DownloadTaskService:
         """
         按 start/stop 操作控制单个下载任务。
         """
+        if operation in ("start", "stop") and protection_enabled() and not name:
+            name = _unique_downloader(self._list_torrents, hash_str, pause=operation == "stop")
+            if not name:
+                return False
         if operation == "start":
-            if protection_enabled() and not name:
-                name = self._unique_downloader(hash_str)
-                if not name:
-                    return False
             return self._start_torrents(hashs=[hash_str], downloader=name)
         if operation == "stop":
             return self._stop_torrents(hashs=[hash_str], downloader=name)
@@ -145,17 +175,10 @@ class DownloadTaskService:
         删除单个下载任务。
         """
         if protection_enabled() and not name:
-            name = self._unique_downloader(hash_str)
+            name = _unique_downloader(self._list_torrents, hash_str)
             if not name:
                 return False
         return self._remove_torrents(hashs=[hash_str], downloader=name)
-
-    def _unique_downloader(self, hash_str: str) -> Optional[str]:
-        """
-        兼容未传实例的请求，只有唯一匹配时才提交给执行端再次核实。
-        """
-        tasks = self._list_torrents(hashs=[hash_str], include_all_tags=True)
-        return tasks[0].downloader if tasks and len(tasks) == 1 else None
 
 
 class DownloadTaskMutationService:
@@ -236,6 +259,10 @@ class DownloadTaskMutationService:
         if not any(value is not None and value != [] for value in mutation_values):
             raise ValueError("至少需要指定一个要更新的字段")
         resolved_downloader = downloader
+        if not resolved_downloader and action == "stop" and protection_enabled():
+            resolved_downloader = _unique_downloader(self._list_torrents, hash_value, pause=True)
+            if not resolved_downloader:
+                raise ValueError("无法唯一定位暂停目标，请指定下载器")
         if not resolved_downloader:
             torrents = (
                 self._list_torrents(

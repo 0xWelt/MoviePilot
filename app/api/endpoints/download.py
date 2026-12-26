@@ -28,6 +28,7 @@ from app.application.configuration import (
 from app.application.directory import DirectoryHelper
 from app.application.download.admission import DownloadAuthorizationError, scoped_download_authorization
 from app.application.download.organization import organize_existing_source
+from app.application.download.protection import protection_enabled
 from app.application.download.tasks import DownloadTaskMutationService
 from app.application.history import scoped_download_owner
 from app.application.security.authorization import get_channel_authorization
@@ -674,6 +675,8 @@ def stop(
     由管理用户暂停指定下载任务。
     """
     ret = DownloadChain().set_downloading(hashString, "stop", name=name)
+    if not ret and not name and protection_enabled():
+        return _SchemaResponse(success=False, message="请核对任务状态并明确选择下载器")
     return _SchemaResponse(success=True if ret else False)
 
 

@@ -19,6 +19,7 @@ from torrentool.torrent import Torrent
 
 from app.application.download.protection import (
     DownloadConflict,
+    invalid_pause_response,
     protect_download,
     protection_enabled,
     supports_guard_claim,
@@ -476,7 +477,7 @@ class Qbittorrent:
                     torrents.clear()
                     del torrents
                 return results, False
-            return torrents or [], False
+            return torrents or [], invalid_pause_response(torrents)
         except Exception as err:
             logger.error(f"获取种子列表出错：{str(err)}")
             return [], True

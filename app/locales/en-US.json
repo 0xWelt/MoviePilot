@@ -547,6 +547,8 @@
     "无法连接qbittorrent下载器": "Unable to connect to qBittorrent downloader",
     "无法连接transmission下载器": "Unable to connect to Transmission downloader",
     "无法连接rTorrent下载器": "Unable to connect to rTorrent downloader",
+    "请核对任务状态并明确选择下载器": "Check the task status and select a downloader.",
+    "无法唯一定位暂停目标，请指定下载器": "Cannot identify a unique task to pause. Select a downloader.",
     "下载任务已存在": "Download task already exists",
     "获取种子文件失败，下载任务可能在暂停状态": "Failed to get torrent file. The download task may be paused",
     "添加下载成功": "Download added successfully",
