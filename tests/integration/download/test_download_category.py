@@ -2,14 +2,18 @@
 下载链到 qBittorrent SDK 的分类与自动管理参数回归。
 """
 
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+import app.chain.download.submission as submission
+from app.application.download import protection
 from app.chain.download import DownloadChain
-from app.domain.context import Context, MediaInfo, MusicInfo
+from app.domain.context import Context, MediaInfo, MusicInfo, TorrentInfo
+from app.domain.metainfo import MetaInfo
 from app.modules.qbittorrent import QbittorrentModule
 from app.modules.qbittorrent.qbittorrent import Qbittorrent
 from app.schemas.types import MediaType
@@ -104,3 +108,86 @@ def test_download_category_reaches_qbittorrent_sdk(
     assert media.to_dict() == original_media
     chain._settle_accepted_download.assert_called_once()
     chain._record_rejected_download.assert_not_called()
+
+
+@pytest.fixture
+def routed_download(qb_download, monkeypatch):
+    """
+    走真实准备与提交路径，隔离站点、识别、下载器及持久化。
+    """
+    chain, server, torrent_hash = qb_download
+    server._category = False
+    chain.messagehelper = Mock()
+    media = MediaInfo(type=MediaType.MOVIE, title="Demo")
+    context = Context(
+        meta_info=MetaInfo("Demo.2026"),
+        media_info=media,
+        torrent_info=TorrentInfo(site=7, title="Demo", enclosure="https://test.invalid/file/1"),
+    )
+    helper = Mock()
+    helper.get_fileinfo_from_torrent_content.return_value = ("", [])
+    monkeypatch.setattr(submission, "TorrentHelper", lambda: helper)
+    monkeypatch.setattr(submission, "MediaChain", lambda: SimpleNamespace(supplement_tmdb_info=lambda *_: media))
+    monkeypatch.setattr(chain, "_apply_resource_download_event", lambda *_: (None, None))
+    monkeypatch.setattr(chain, "_resolve_media_download_dir", lambda **_: ("local", Path("/downloads"), None))
+    monkeypatch.setattr(chain, "_apply_resource_submit_event", lambda **_: None)
+    route = protection.DownloadRoute(7, "target", "node", 1)
+    router = Mock(return_value=route)
+    guard = Mock(side_effect=lambda _: nullcontext())
+    monkeypatch.setattr(protection, "_guard", None)
+    monkeypatch.setattr(protection, "_router", None)
+    protection.configure_download_guard(enabled=True, guard=guard, router=router)
+
+    def execute(downloader=None):
+        """
+        省略实例模拟手动未选下载器，传入实例模拟订阅指定。
+        """
+        return chain._execute_download_single(
+            context, torrent_content=f"magnet:?xt=urn:btih:{torrent_hash}", downloader=downloader,
+            source="subscribe" if downloader else "Manual", return_detail=True,
+        )
+
+    return SimpleNamespace(
+        execute=execute, context=context, client=server.qbc, router=router,
+        guard=guard, route=route, digest=torrent_hash,
+    )
+
+
+@pytest.mark.parametrize("requested", [None, "target"])
+def test_routing_reaches_bound_client_without_category(routed_download, requested):
+    """
+    手动未选或订阅已选正确实例时，分类缺省不改变目标。
+    """
+    result, _ = routed_download.execute(requested)
+    assert result == routed_download.digest
+    routed_download.router.assert_called_with(7, (("https", "test.invalid", 443),))
+    effect = routed_download.guard.call_args.args[0]
+    assert effect.client is routed_download.client
+    assert effect.route == routed_download.route
+    routed_download.client.torrents_add.assert_called_once()
+    assert routed_download.client.torrents_add.call_args.kwargs["category"] is None
+
+
+@pytest.mark.parametrize("case", ["request", "site", "origin", "missing", "offline", "revision", "connection"])
+def test_routing_rejects_conflicts_before_submit(routed_download, case):
+    """
+    模板冲突、来源不明、失联、换绑和实际连接不符均不得向默认下载器投递。
+    """
+    torrent = routed_download.context.torrent_info
+    if case == "site":
+        torrent.site_downloader = "other"
+    elif case == "origin":
+        torrent.site = 9
+    elif case == "missing":
+        torrent.enclosure = None
+    elif case == "offline":
+        routed_download.router.side_effect = ConnectionError()
+    elif case == "revision":
+        routed_download.router.side_effect = [
+            routed_download.route, protection.DownloadRoute(7, "target", "replacement", 2),
+        ]
+    elif case == "connection":
+        routed_download.guard.side_effect = protection.DownloadConflict()
+    result, reason = routed_download.execute("other" if case == "request" else None)
+    assert result is None and reason
+    routed_download.client.torrents_add.assert_not_called()

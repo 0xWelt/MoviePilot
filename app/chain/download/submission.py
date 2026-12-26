@@ -29,6 +29,13 @@ from app.application.download.admission import (
     subscription_download_label,
     verify_download_authorization,
 )
+from app.application.download.protection import (
+    DownloadConflict,
+    DownloadRoute,
+    protection_enabled,
+    resolve_download_route,
+    scoped_download_route,
+)
 from app.application.history import get_download_owner, scoped_download_owner
 from app.application.site.protocol import is_expiring_download_url, torrent_resource_identity
 
@@ -508,6 +515,7 @@ class _PreparedDownload:
     :param download_uri: 按目录配置解析出的最终下载保存地址
     :param download_episodes: 本次下载的集数范围文本，非剧集或无需限制时为 None
     :param site_downloader: 站点配置指定的下载器名称，未指定时为 None
+    :param route: 受管提交的实例与修订快照，默认单端不使用
     """
 
     torrent: TorrentInfo
@@ -520,6 +528,7 @@ class _PreparedDownload:
     download_uri: str
     download_episodes: Optional[str]
     site_downloader: Optional[str]
+    route: Optional[DownloadRoute] = None
 
 
 class _DownloadResourceOwner(_DownloadOwnerBase):
@@ -541,6 +550,20 @@ class _DownloadResourceOwner(_DownloadOwnerBase):
             return parts.scheme, parts.hostname, port
         except ValueError:
             return None
+
+    def _resolve_download_route(
+        self, torrent: TorrentInfo, downloader: Optional[str],
+    ) -> Optional[DownloadRoute]:
+        """
+        只投影资源实际来源，不依赖站点显示名、媒体分类或订阅模板。
+        """
+        if not protection_enabled():
+            return None
+        origins = tuple(
+            origin for link in (torrent.enclosure, torrent.page_url)
+            if (origin := self._credential_origin(link)) is not None
+        )
+        return resolve_download_route(torrent.site, origins, downloader or torrent.site_downloader)
 
     def _with_site_credentials(self, torrent: TorrentInfo) -> TorrentInfo:
         """
@@ -1344,7 +1367,12 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
         if synced is None:
             return None, "下载上下文缺少媒体或元数据信息"
         torrent, media, meta = synced
-        site_downloader = torrent.site_downloader
+        try:
+            route = self._resolve_download_route(torrent, downloader)
+        except DownloadConflict as error:
+            self.messagehelper.put(str(error), title="下载失败", role="system", level="error")
+            return None, str(error)
+        site_downloader = route.downloader if route else torrent.site_downloader
         download_episodes = episode_rules.format_ranges(list(episodes)) if episodes else None
         if episodes is not None:
             context.selected_episodes = sorted(set(episodes))
@@ -1413,6 +1441,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
             download_uri=download_uri,
             download_episodes=download_episodes,
             site_downloader=site_downloader,
+            route=route,
         ), None
 
     def _submit_prepared_download(
@@ -1482,21 +1511,28 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
                 if self._subscription_download_cancelled(governance):
                     return None, "订阅下载在提交前已取消"
                 verify_download_authorization(authorization)
-                if governance and governance.mark_started:
-                    governance.mark_started()
-                result = self.download(
-                    content=prepared.torrent_content,
-                    cookie=prepared.torrent.site_cookie,
-                    episodes=cast(Set[int], episodes),
-                    download_dir=prepared.download_dir,
-                    category=category,
-                    label=label,
-                    downloader=downloader or prepared.site_downloader,
-                    custom_words=custom_words,
-                    episode_selection=torrent_rules.episode_selection_for_context(context) if episodes else None,
-                    confirmed_selection=previous_selection,
-                    user_specified=user_specified,
-                )
+                try:
+                    route = self._resolve_download_route(prepared.torrent, downloader)
+                except DownloadConflict as error:
+                    return None, str(error)
+                if route != getattr(prepared, "route", None):
+                    return None, "下载器绑定已变化，请重新选择资源"
+                with scoped_download_route(route):
+                    if governance and governance.mark_started:
+                        governance.mark_started()
+                    result = self.download(
+                        content=prepared.torrent_content,
+                        cookie=prepared.torrent.site_cookie,
+                        episodes=cast(Set[int], episodes),
+                        download_dir=prepared.download_dir,
+                        category=category,
+                        label=label,
+                        downloader=downloader or prepared.site_downloader,
+                        custom_words=custom_words,
+                        episode_selection=torrent_rules.episode_selection_for_context(context) if episodes else None,
+                        confirmed_selection=previous_selection,
+                        user_specified=user_specified,
+                    )
             missing_downloader = not result
             actual_downloader, download_hash, layout, error_msg = (
                 result

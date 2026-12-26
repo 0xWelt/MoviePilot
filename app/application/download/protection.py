@@ -3,6 +3,7 @@
 """
 
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional, Union
 
@@ -11,6 +12,29 @@ class DownloadConflict(RuntimeError):
     """
     无法在提交前证明任务或文件可以安全变更。
     """
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadRoute:
+    """
+    根据真实来源核准的下载实例。查找名称不作为持久身份。
+
+    :param site_id: 核准的目标站点标识
+    :param downloader: 宿主唯一查找名称
+    :param instance_key: 绑定的稳定实例标识
+    :param revision: 核准时的绑定修订
+    """
+
+    site_id: int
+    downloader: str
+    instance_key: str
+    revision: int
+
+
+Origin = tuple[str, str, int]
+DownloadRouter = Callable[[int, tuple[Origin, ...]], DownloadRoute]
+_router: Optional[DownloadRouter] = None
+_route: ContextVar[Optional[DownloadRoute]] = ContextVar("download_route", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +49,9 @@ class DownloadEffect:
     :param category: 下载器分类，空字符串表示清除
     :param downloader: 已有记录中的实例名称，仅用于查找
     :param storage: 文件所在存储标识
+    :param route: 本次提交核准的实例，保护方须在实际请求前复核连接与修订
+    :param files: 新增种子中的相对路径及字节大小，未知时为空
+    :param file_ids: 选集请求实际影响的文件序号，未知时为空
     """
 
     action: str
@@ -34,6 +61,9 @@ class DownloadEffect:
     category: Optional[str] = None
     downloader: Optional[str] = None
     storage: Optional[str] = None
+    route: Optional[DownloadRoute] = None
+    files: tuple[tuple[str, int], ...] = ()
+    file_ids: tuple[int, ...] = ()
 
 
 DownloadGuard = Callable[[DownloadEffect], AbstractContextManager[None]]
@@ -47,16 +77,61 @@ def _unavailable(_effect: DownloadEffect) -> AbstractContextManager[None]:
     raise DownloadConflict("下载资源保护尚未就绪")
 
 
-def configure_download_guard(*, enabled: bool, guard: Optional[DownloadGuard] = None) -> None:
+def configure_download_guard(
+    *, enabled: bool, guard: Optional[DownloadGuard] = None, router: Optional[DownloadRouter] = None,
+) -> None:
     """
     在启动下载服务前由组合层一次性配置，停机完成后再解除。
 
     :param enabled: 启用共享资源保护；普通单端默认不安装
     :param guard: 先预占真实作用集，再锁内核实绑定与策略，覆盖实际提交直至取得回执。
         异常或结果不明时保留引用并对账，禁止自动重发或吞掉执行异常
+    :param router: 根据站点标识和脱敏来源核实当前绑定，失联或无法唯一定位时拒绝
     """
-    global _guard
+    global _guard, _router
+    _router = router if enabled else None
     _guard = (guard if guard is not None else _unavailable) if enabled else None
+
+
+def resolve_download_route(
+    site_id: Optional[int], origins: tuple[Origin, ...], requested: Optional[str],
+) -> Optional[DownloadRoute]:
+    """
+    校验实际资源对应的目标，禁止把订阅模板或手工指定的冲突实例当成回退依据。
+
+    :param site_id: 资源事件处理后的目标站点
+    :param origins: 资源下载链接及详情页的协议、主机与端口，不传递路径和查询参数
+    :param requested: 调用方或站点已经指定的实例
+    :return: 受管路由，普通单端返回空
+    :raises DownloadConflict: 证据不足、实例故障或指定目标不一致
+    """
+    if not protection_enabled():
+        return None
+    router = _router
+    if router is None or type(site_id) is not int or site_id <= 0 or not origins:
+        raise DownloadConflict("无法核实下载来源，请从目标站点重新选择资源")
+    try:
+        route = router(site_id, origins)
+        if (route.site_id != site_id or not route.downloader or not route.instance_key
+                or type(route.revision) is not int or route.revision <= 0):
+            raise ValueError
+    except Exception:
+        raise DownloadConflict("无法核实站点绑定，请检查目标下载器及站点配置") from None
+    if requested and requested != route.downloader:
+        raise DownloadConflict("所选下载器与站点绑定冲突，请清空指定下载器或选择站点绑定的实例")
+    return route
+
+
+@contextmanager
+def scoped_download_route(route: Optional[DownloadRoute]) -> Iterator[None]:
+    """
+    仅向本次同步提交传递冻结路由，嵌套调用及异常返回时恢复外层上下文。
+    """
+    token = _route.set(route)
+    try:
+        yield
+    finally:
+        _route.reset(token)
 
 
 def protection_enabled() -> bool:
@@ -76,6 +151,8 @@ def protect_download(
     category: Optional[str] = None,
     downloader: Optional[str] = None,
     storage: Optional[str] = None,
+    files: tuple[tuple[str, int], ...] = (),
+    file_ids: tuple[int, ...] = (),
 ) -> Iterator[None]:
     """
     在执行线程中包住实际副作用，不能提前在异步入队处解除。
@@ -87,6 +164,8 @@ def protect_download(
     :param category: 可能引起自动迁移的分类
     :param downloader: 记录关联的实例查找名
     :param storage: 源路径的存储
+    :param files: 新增任务的文件清单与预期大小
+    :param file_ids: 选集修改中的文件序号
     :raises DownloadConflict: 未获得准入或无法确认结果
     """
     guard = _guard
@@ -94,7 +173,10 @@ def protect_download(
         yield
         return
     identities = (hashes,) if isinstance(hashes, str) else tuple(hashes)
-    effect = DownloadEffect(action, client, identities, paths, category, downloader, storage)
+    route = _route.get() if action == "add" else None
+    if action == "add" and route is None:
+        raise DownloadConflict("未核实站点路由，无法提交下载任务")
+    effect = DownloadEffect(action, client, identities, paths, category, downloader, storage, route, files, file_ids)
     with ExitStack() as stack:
         try:
             stack.enter_context(guard(effect))

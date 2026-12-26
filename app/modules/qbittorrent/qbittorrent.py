@@ -30,24 +30,23 @@ _DOWNLOADER_CONNECT_TIMEOUT_SECONDS = 3
 _DOWNLOADER_READ_TIMEOUT_SECONDS = 60
 
 
-def _addition_resources(content: Union[str, bytes], save_path: Optional[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _addition_resources(content: Union[str, bytes]) -> tuple[tuple[str, ...], tuple[tuple[str, int], ...]]:
     """
     仅向保护方提供任务别名、保存位置与相对文件名。未知清单须由执行方隔离。
 
     :param content: 原始种子或下载链接，不向保护方传递链接和原文
-    :param save_path: 下载器实际请求的保存根，缺省用空字符串标记
-    :return: 全部可解析哈希和以保存根开头的路径序列
+    :return: 可解析的全部哈希和完整相对路径、大小对
     """
     if not protection_enabled():
         return (), ()
     hashes = tuple(sorted(torrent_rules.download_hashes(content)))
-    paths = (save_path or "",)
+    files: tuple[tuple[str, int], ...] = ()
     if isinstance(content, bytes) and not torrent_rules.is_magnet_link(content):
         try:
-            paths += tuple(item.name for item in Torrent.from_string(content).files)
+            files = tuple((item.name, item.length) for item in Torrent.from_string(content).files)
         except Exception:
             raise DownloadConflict("无法确认新增任务文件范围") from None
-    return hashes, paths
+    return hashes, files
 
 
 class Qbittorrent:
@@ -624,8 +623,8 @@ class Qbittorrent:
             kwargs.setdefault("seedMode", kwargs["is_skip_checking"])
         try:
             client = self.qbc
-            hashes, paths = _addition_resources(content, save_path)
-            with protect_download("add", client, hashes, paths=paths, category=category):
+            hashes, files = _addition_resources(content)
+            with protect_download("add", client, hashes, paths=(save_path or "",), category=category, files=files):
                 cookie_to_use = cookie
                 if urls and cookie and not torrent_rules.is_magnet_link(urls):
                     if self.__sync_download_cookies(url=urls, cookie_header=cookie):
@@ -745,7 +744,9 @@ class Qbittorrent:
             return False
         try:
             client = self.qbc
-            with protect_download("selection", client, str(kwargs["torrent_hash"])):
+            indices = kwargs["file_ids"]
+            file_ids = tuple(indices) if isinstance(indices, (list, tuple)) else ()
+            with protect_download("selection", client, str(kwargs["torrent_hash"]), file_ids=file_ids):
                 client.torrents_file_priority(
                     torrent_hash=kwargs.get("torrent_hash"),
                     file_ids=kwargs.get("file_ids"),
