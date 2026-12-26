@@ -2,10 +2,11 @@
 下载任务及其文件副作用的同步准入边界。
 """
 
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Callable, Iterator, Optional, Union
+from typing import Callable, Iterator, Optional
 
 
 class DownloadConflict(RuntimeError):
@@ -52,6 +53,8 @@ class DownloadEffect:
     :param route: 本次提交核准的实例，保护方须在实际请求前复核连接与修订
     :param files: 新增种子中的相对路径及字节大小，未知时为空
     :param file_ids: 选集请求实际影响的文件序号，未知时为空
+    :param paused: 新增任务是否明确要求暂停加入
+    :param priority: 下载器选集请求中的目标优先级
     """
 
     action: str
@@ -64,10 +67,14 @@ class DownloadEffect:
     route: Optional[DownloadRoute] = None
     files: tuple[tuple[str, int], ...] = ()
     file_ids: tuple[int, ...] = ()
+    paused: bool = False
+    priority: Optional[int] = None
 
 
 DownloadGuard = Callable[[DownloadEffect], AbstractContextManager[None]]
+ClaimConsumer = Callable[[DownloadEffect, dict[str, object]], None]
 _guard: Optional[DownloadGuard] = None
+_consumer: Optional[ClaimConsumer] = None
 
 
 def _unavailable(_effect: DownloadEffect) -> AbstractContextManager[None]:
@@ -79,6 +86,7 @@ def _unavailable(_effect: DownloadEffect) -> AbstractContextManager[None]:
 
 def configure_download_guard(
     *, enabled: bool, guard: Optional[DownloadGuard] = None, router: Optional[DownloadRouter] = None,
+    consume: Optional[ClaimConsumer] = None,
 ) -> None:
     """
     在启动下载服务前由组合层一次性配置，停机完成后再解除。
@@ -87,8 +95,10 @@ def configure_download_guard(
     :param guard: 先预占真实作用集，再锁内核实绑定与策略，覆盖实际提交直至取得回执。
         异常或结果不明时保留引用并对账，禁止自动重发或吞掉执行异常
     :param router: 根据站点标识和脱敏来源核实当前绑定，失联或无法唯一定位时拒绝
+    :param consume: 在调用方已持有的保护范围内原子校验并消费单次凭证，未通过必须抛出异常
     """
-    global _guard, _router
+    global _guard, _router, _consumer
+    _consumer = consume if enabled and guard is not None else None
     _router = router if enabled else None
     _guard = (guard if guard is not None else _unavailable) if enabled else None
 
@@ -134,6 +144,29 @@ def scoped_download_route(route: Optional[DownloadRoute]) -> Iterator[None]:
         _route.reset(token)
 
 
+def supports_guard_claim() -> bool:
+    """
+    仅在安装了实际消费器后允许调用方复用同一操作的预占。
+    """
+    return _consumer is not None
+
+
+def _consume(effect: DownloadEffect, claim: dict[str, object]) -> None:
+    """
+    严格限制内存凭证结构，失败只返回固定原因，不传递适配器异常正文。
+    """
+    consume = _consumer
+    if (consume is None or type(claim) is not dict or set(claim) != {"op_id", "owner", "revision", "token"}
+            or type(claim["revision"]) is not int or claim["revision"] <= 0
+            or not all(isinstance(claim[key], str) and claim[key] for key in ("op_id", "owner", "token"))):
+        raise DownloadConflict("无法复用下载操作预占")
+    try:
+        if consume(effect, claim.copy()) is not None:
+            raise DownloadConflict("下载操作未获确认")
+    except Exception:
+        raise DownloadConflict("下载操作未获准入") from None
+
+
 def protection_enabled() -> bool:
     """
     返回是否需要对实例歧义及旧入口执行保护。
@@ -145,7 +178,7 @@ def protection_enabled() -> bool:
 def protect_download(
     action: str,
     client: Optional[object] = None,
-    hashes: Union[str, list[str], tuple[str, ...]] = (),
+    hashes: Iterable[str] = (),
     *,
     paths: tuple[str, ...] = (),
     category: Optional[str] = None,
@@ -153,6 +186,9 @@ def protect_download(
     storage: Optional[str] = None,
     files: tuple[tuple[str, int], ...] = (),
     file_ids: tuple[int, ...] = (),
+    guard_claim: Optional[dict[str, object]] = None,
+    paused: bool = False,
+    priority: Optional[int] = None,
 ) -> Iterator[None]:
     """
     在执行线程中包住实际副作用，不能提前在异步入队处解除。
@@ -166,17 +202,27 @@ def protect_download(
     :param storage: 源路径的存储
     :param files: 新增任务的文件清单与预期大小
     :param file_ids: 选集修改中的文件序号
+    :param guard_claim: 仅供预占消费器同步核实的单次凭证，不写入操作快照
+    :param paused: 新增时是否暂停
+    :param priority: 选集修改优先级
     :raises DownloadConflict: 未获得准入或无法确认结果
     """
     guard = _guard
-    if guard is None:
+    if guard is None and guard_claim is None:
         yield
         return
     identities = (hashes,) if isinstance(hashes, str) else tuple(hashes)
-    route = _route.get() if action == "add" else None
-    if action == "add" and route is None:
+    route = _route.get() if action in {"add", "selection", "start", "force_start"} else None
+    effect = DownloadEffect(
+        action=action, client=client, hashes=identities, paths=paths, category=category, downloader=downloader,
+        storage=storage, route=route, files=files, file_ids=file_ids, paused=paused, priority=priority,
+    )
+    if guard_claim is not None:
+        _consume(effect, guard_claim)
+        yield
+        return
+    if guard is None or (action == "add" and route is None):
         raise DownloadConflict("未核实站点路由，无法提交下载任务")
-    effect = DownloadEffect(action, client, identities, paths, category, downloader, storage, route, files, file_ids)
     with ExitStack() as stack:
         try:
             stack.enter_context(guard(effect))

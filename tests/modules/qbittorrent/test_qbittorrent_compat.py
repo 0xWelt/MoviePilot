@@ -374,7 +374,7 @@ def _load_qbittorrent_modules():
     qbittorrentapi_module.Forbidden403Error = type("Forbidden403Error", (Exception,), {})
     qbittorrentapi_module.Unauthorized401Error = type("Unauthorized401Error", (Exception,), {})
     qbittorrentapi_module.Client = object
-    qbittorrentapi_client_module.Client = object
+    qbittorrentapi_client_module.Client = types.SimpleNamespace
     qbittorrentapi_transfer_module.TransferInfoDictionary = dict
 
     app_module.core = core_module
@@ -1124,7 +1124,7 @@ def test_guard_rejects_before_client_changes(monkeypatch):
     with pytest.raises(protection.DownloadConflict):
         server.add_torrent(content="https://example.invalid/demo.torrent")
     assert not client.mock_calls
-    assert server.stop_torrents("x")
+    assert server.stop_torrents("a" * 40)
     assert server.change_torrent("x", upload_limit=1024)
 
 
@@ -1144,7 +1144,7 @@ def test_guard_covers_actual_connection_and_request(monkeypatch):
         保存调用目标，模拟保护期间客户端发生替换。
         """
         assert effect.client is client
-        assert effect.action == "delete" and effect.hashes == ("abc", "def")
+        assert effect.action == "delete" and effect.hashes == ("a" * 40, "d" * 40)
         server.qbc = replacement
         calls.append("enter")
         yield
@@ -1152,6 +1152,6 @@ def test_guard_covers_actual_connection_and_request(monkeypatch):
 
     monkeypatch.setattr(protection, "_guard", authorize)
     client.torrents_delete.side_effect = lambda **kwargs: calls.append(kwargs)
-    assert server.delete_torrents(True, ["abc", "def"])
-    assert calls == ["enter", {"delete_files": True, "torrent_hashes": ["abc", "def"]}, "exit"]
+    assert server.delete_torrents(True, ["a" * 40, "d" * 40])
+    assert calls == ["enter", {"delete_files": True, "torrent_hashes": ("a" * 40, "d" * 40)}, "exit"]
     replacement.torrents_delete.assert_not_called()

@@ -16,6 +16,13 @@ Ordinary direct HTTP, RequestUtils Session bridges and Application-owned DNS I/O
 `temporary_debt` with an empty target state. Runtime wildcard imports from registered egress roots
 are forbidden.
 
+The existing qBittorrent module owns its SDK transport. For guarded mutations only,
+`_SingleSubmission._post` uses the SDK endpoint version check and one SDK request
+on the verified client session. This retains authentication and TLS settings while
+preventing request-manager retries, login replay and redirect forwarding. Treat
+ambiguous responses as requiring reconciliation. Recheck these two internal SDK
+methods and the actual request count when upgrading `qbittorrentapi`.
+
 `RequestUtils` handles:
 - Proxy configuration (from `settings.PROXY_*`)
 - Timeouts

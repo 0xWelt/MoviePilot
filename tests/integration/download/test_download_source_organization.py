@@ -153,7 +153,12 @@ def source_context(monkeypatch):
     source_context.qbc = Mock()
     source_context.torrent_files = [NS(name="Karen Mok - Loving Gaze 2002 FLAC/01.flac")]
     module = NS(
-        get_instance=lambda _name: NS(qbc=source_context.qbc),
+        get_instance=lambda _name: NS(
+            qbc=source_context.qbc,
+            rename_folder=lambda client, digest, old, new: client.torrents_rename_folder(
+                torrent_hash=digest, old_path=old, new_path=new,
+            ),
+        ),
         torrent_files=lambda **_kwargs: source_context.torrent_files,
     )
     source_context.chain = Mock()

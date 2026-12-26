@@ -299,15 +299,18 @@ def _rename_qb_root(chain: Any, downloader: str, hash_value: str, old_name: str,
     module = _qb_module(chain)
     server = module.get_instance(downloader) if module else None
     client = getattr(server, "qbc", None)
-    if client is None:
+    if server is None or client is None:
         return False
     try:
         with protect_download("rename", client, hash_value, paths=(old_name, new_name), downloader=downloader):
-            client.torrents_rename_folder(
-                torrent_hash=hash_value,
-                old_path=old_name,
-                new_path=new_name,
-            )
+            if protection_enabled():
+                server.rename_folder(client, hash_value, old_name, new_name)
+            else:
+                client.torrents_rename_folder(
+                    torrent_hash=hash_value,
+                    old_path=old_name,
+                    new_path=new_name,
+                )
         return True
     except Exception:
         return False

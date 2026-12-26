@@ -698,7 +698,7 @@
           "from:qbittorrentapi.transfer.TransferInfoDictionary as TransferInfoDictionary",
           "import:qbittorrentapi as qbittorrentapi"
         ],
-        "fingerprint": "b2f5a27f0c54cf95ed42fe99848fd6c9c0641caca8bc4ff8006a411cb427066d",
+        "fingerprint": "6754fe6acdce749442646165395bc0aa08a7c966635f9ab59da2cafbdb3338ab",
         "kind": "network_sdk",
         "source": "app.modules.qbittorrent.qbittorrent",
         "target": "qbittorrentapi",
@@ -707,7 +707,9 @@
           "Qbittorrent.__login_qbittorrent|call:app_version",
           "Qbittorrent.__login_qbittorrent|call:auth_log_in",
           "Qbittorrent.__sync_incomplete_file_suffix|call:app_preferences",
-          "Qbittorrent.__sync_incomplete_file_suffix|call:app_set_preferences"
+          "Qbittorrent.__sync_incomplete_file_suffix|call:app_set_preferences",
+          "_SingleSubmission._post|call:_is_endpoint_supported_for_version",
+          "_SingleSubmission._post|call:_request"
         ]
       },
       {

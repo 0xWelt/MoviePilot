@@ -141,7 +141,7 @@ FROZEN_EGRESS_FINGERPRINT_BY_EDGE = {
     # 媒体库查询复用同一账号隔离策略，新调用仅在 Plex._browse_client 内使用既有 SDK。
     ("app.modules.plex.plex", "plexapi"): "4e95a406dbd57e9ff44ccac8b1653ec7e487c9d30c9dacb0d3441d739e90fb5b",
     ("app.modules.plex.plex", "requests"): "e49c0856fd6c99a3409850898aac7e6e3fa611d4e91546634c178fbfd244e8da",
-    ("app.modules.qbittorrent.qbittorrent", "qbittorrentapi"): "b2f5a27f0c54cf95ed42fe99848fd6c9c0641caca8bc4ff8006a411cb427066d",
+    ("app.modules.qbittorrent.qbittorrent", "qbittorrentapi"): "6754fe6acdce749442646165395bc0aa08a7c966635f9ab59da2cafbdb3338ab",
     ("app.modules.qqbot.gateway", "websocket"): "6f6b7d61f3a95e620e67c450d544f0aa077f087a188d98f32e4501d94c6b37ae",
     ("app.modules.rtorrent.rtorrent", "http.client"): "6adc93b3bc479dfe81197554c7977930a60abc51714f14ef29298eb40730aaf7",
     ("app.modules.rtorrent.rtorrent", "socket.create_connection"): "878114d6b1bda091bd3b3d8aa819831d84381682feba78267592d2593295af90",

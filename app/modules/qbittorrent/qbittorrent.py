@@ -2,8 +2,10 @@
 Qbittorrent 客户端连接与下载任务操作封装。
 """
 
+import re
 import time
 import traceback
+from collections.abc import Iterable, Mapping
 from http.cookies import SimpleCookie
 from typing import Any, List, Optional, Tuple, Union
 from urllib.parse import urlparse
@@ -15,7 +17,12 @@ from qbittorrentapi.client import Client
 from qbittorrentapi.transfer import TransferInfoDictionary
 from torrentool.torrent import Torrent
 
-from app.application.download.protection import DownloadConflict, protect_download, protection_enabled
+from app.application.download.protection import (
+    DownloadConflict,
+    protect_download,
+    protection_enabled,
+    supports_guard_claim,
+)
 from app.domain import torrent as torrent_rules
 from app.foundation import url as url_tools
 from app.runtime.log import logger
@@ -49,10 +56,138 @@ def _addition_resources(content: Union[str, bytes]) -> tuple[tuple[str, ...], tu
     return hashes, files
 
 
+def _check_claimed_add(
+    options: dict[str, object], urls: Optional[str], automatic: Optional[bool], paused: Optional[bool],
+) -> None:
+    """
+    统一受管请求的新旧校验字段，拒绝可能改变路径、布局或停态的额外参数。
+
+    :param options: 只修改本次调用的关键字副本，不将未经校验的别名传给下载器
+    :param urls: 外部链接无法在提交前确认实际文件
+    :param automatic: 禁止自动管理重新选择位置
+    :param paused: 以实际停态为准，两个版本字段必须一致
+    """
+    for name in ("is_skip_checking", "skip_checking", "seedMode"):
+        if options.pop(name, False) is not False:
+            raise DownloadConflict("受保护的下载任务不得跳过校验")
+    if urls is not None or automatic is not False or type(paused) is not bool:
+        raise DownloadConflict("新增任务状态无法验证")
+    if options.keys() - {"content_layout", "upload_limit", "download_limit"}:
+        raise DownloadConflict("新增任务包含未核实的参数")
+    if options.get("content_layout", "Original") != "Original":
+        raise DownloadConflict("新增任务布局无法验证")
+    options.update(is_skip_checking=False, seedMode=False, is_stopped=paused, content_layout="Original")
+
+
+def _task_snapshot(ids: Iterable[str]) -> Union[str, tuple[str, ...]]:
+    """
+    一次性冻结下载器选择器；不允许通配符、分隔符、空集合或重复哈希。
+    """
+    if isinstance(ids, (Mapping, bytes)):
+        raise DownloadConflict("任务范围无效")
+    values = (ids,) if isinstance(ids, str) else tuple(ids)
+    if not values or any(type(v) is not str or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", v)
+                         for v in values):
+        raise DownloadConflict("任务标识无效")
+    if len(set(v.lower() for v in values)) != len(values):
+        raise DownloadConflict("任务标识重复")
+    return values[0] if isinstance(ids, str) else values
+
+
+def _single_hash(value: object) -> str:
+    """
+    只允许明确的单一字符串哈希，不接受运行时可变的隐式转换结果。
+    """
+    if type(value) is not str:
+        raise DownloadConflict("需要单一任务标识")
+    _task_snapshot(value)
+    return value
+
+
+def _file_snapshot(indices: object, priority: object) -> tuple[int, ...]:
+    """
+    只接受明确的文件序号，自此授权与发送使用同一个不可变序列。
+    """
+    if not isinstance(indices, Iterable) or isinstance(indices, (str, bytes, Mapping)):
+        raise DownloadConflict("选集范围无效")
+    values = tuple(indices)
+    if not values or any(type(i) is not int or i < 0 for i in values) or len(set(values)) != len(values):
+        raise DownloadConflict("选集序号无效")
+    if type(priority) is not int or priority not in (0, 1, 6, 7):
+        raise DownloadConflict("选集优先级无效")
+    return values
+
+
+class _SingleSubmission:
+    """
+    仅为一次调用借用当前客户端。沿用 SDK 的业务表单、认证会话、TLS 和版本检查，
+    跳过认证重放及最少重试一次的请求管理器，不改变原实例的并发读请求。
+    """
+
+    def __init__(self, client: Client) -> None:
+        """
+        捕获已经核实的连接，不复制或关闭它持有的会话。
+        """
+        self._client = client
+        self._sent = False
+
+    def __getattr__(self, name: str) -> Any:
+        """
+        版本查询、文件编码等辅助方法沿用原客户端。
+        """
+        return getattr(self._client, name)
+
+    def _post(self, _name: str, _method: str, **kwargs: Any) -> Any:
+        """
+        在 SDK 完成业务参数投影后只调用一次底层请求，不跟随重定向。
+        """
+        supported = self._client._is_endpoint_supported_for_version(
+            endpoint=f"{_name}/{_method}",
+            version_introduced=kwargs.pop("version_introduced", ""),
+            version_removed=kwargs.pop("version_removed", ""),
+        )
+        if self._sent or not supported:
+            raise DownloadConflict("下载器操作不可重复或当前版本不支持")
+        self._sent = True
+        try:
+            response = self._client._request(
+                http_method="post", api_namespace=_name, api_method=_method,
+                requests_args={"allow_redirects": False}, **kwargs,
+            )
+            if not 200 <= response.status_code < 300:
+                raise DownloadConflict("下载器响应未确认")
+            return response
+        except Exception:
+            raise DownloadConflict("下载器请求结果未知，请核对任务状态") from None
+
+
+def _submit(client: Client, operation: str, **kwargs: Any) -> Any:
+    """
+    受保护的 SDK 动作只发送一次；普通单端和其他客户端保留原有方法。
+    """
+    if protection_enabled() and isinstance(client, Client):
+        return getattr(Client, operation)(_SingleSubmission(client), **kwargs)
+    return getattr(client, operation)(**kwargs)
+
+
 class Qbittorrent:
     """
     Qbittorrent 下载器客户端，封装连接、任务查询和管理操作。
     """
+
+    @staticmethod
+    def rename_folder(client: Client, torrent_hash: str, old_path: str, new_path: str) -> None:
+        """
+        在资源归类已经核准的连接上提交根目录改名。
+        """
+        _submit(client, "torrents_rename_folder", torrent_hash=torrent_hash, old_path=old_path, new_path=new_path)
+
+    @staticmethod
+    def supports_guard_claim() -> bool:
+        """
+        返回当前宿主能否校验同一次操作的预占凭证。
+        """
+        return supports_guard_claim()
 
     def __init__(self, host: Optional[str] = None, port: Optional[int] = None,
                  username: Optional[str] = None, password: Optional[str] = None,
@@ -240,7 +375,10 @@ class Qbittorrent:
             if isinstance(preferences, dict) and preferences.get("incomplete_files_ext") is enabled:
                 return
             with protect_download("suffix", qbt):
-                qbt.app_set_preferences({"incomplete_files_ext": enabled})
+                if protection_enabled():
+                    _submit(qbt, "app_set_preferences", prefs={"incomplete_files_ext": enabled})
+                else:
+                    qbt.app_set_preferences({"incomplete_files_ext": enabled})
             action = "开启" if enabled else "关闭"
             logger.info(f"已{action} qbittorrent 未完成文件追加 .!qB 后缀")
         except Exception as err:
@@ -499,11 +637,15 @@ class Qbittorrent:
         """
         return self._force_resume
 
-    def torrents_set_force_start(self, ids: Union[str, list[str]]) -> bool:
+    def torrents_set_force_start(
+        self, ids: Iterable[str], *,
+        guard_claim: Optional[dict[str, object]] = None,
+    ) -> bool:
         """
         请求强制启动指定种子。
 
         :param ids: 种子哈希或哈希列表
+        :param guard_claim: 仅在复用外部预占时提供，不传给客户端
         :return: 已启用强制启动且请求完成时返回 True；开关关闭、未连接或请求失败时返回 False
         """
         if not self.qbc:
@@ -512,8 +654,9 @@ class Qbittorrent:
             return False
         try:
             client = self.qbc
-            with protect_download("force_start", client, ids):
-                client.torrents_set_force_start(enable=True, torrent_hashes=ids)
+            frozen = _task_snapshot(ids) if guard_claim is not None or protection_enabled() else ids
+            with protect_download("force_start", client, frozen, guard_claim=guard_claim):
+                _submit(client, "torrents_set_force_start", enable=True, torrent_hashes=frozen)
             return True
         except Exception as err:
             logger.error(f"设置强制作种出错：{str(err)}")
@@ -572,6 +715,8 @@ class Qbittorrent:
                     tag: Optional[Union[str, list[str]]] = None,
                     category: Optional[str] = None,
                     cookie: Optional[str] = None,
+                    *,
+                    guard_claim: Optional[dict[str, object]] = None,
                     **kwargs: object
                     ) -> Tuple[bool, List[str]]:
         """
@@ -585,6 +730,7 @@ class Qbittorrent:
         :param tag: 添加到任务的标签
         :param category: 任务分类；分类检查开启时须同时启用自动管理才会传给下载器
         :param cookie: 下载种子链接使用的站点 Cookie；支持 Cookie API 时会合并到下载器凭据
+        :param guard_claim: 已持有的单次提交预占，禁止传给下载器
         :param kwargs: 其余参数传给 torrents_add；ignore_category_check 默认为 True，关闭时检查分类与自动管理开关
         :return: 添加请求是否成功及返回的任务标识列表；旧版成功响应可能没有标识，失败时返回 False 和空列表
         """
@@ -619,18 +765,23 @@ class Qbittorrent:
                 is_auto = False
                 category = None
         # 同时发送新旧字段，由服务端读取支持的名称，避免逐个转种任务查询版本。
-        if kwargs.get("is_skip_checking") is not None:
+        if guard_claim is not None or protection_enabled():
+            _check_claimed_add(kwargs, urls if guard_claim is not None else None, is_auto, is_paused)
+        elif kwargs.get("is_skip_checking") is not None:
             kwargs.setdefault("seedMode", kwargs["is_skip_checking"])
         try:
             client = self.qbc
             hashes, files = _addition_resources(content)
-            with protect_download("add", client, hashes, paths=(save_path or "",), category=category, files=files):
+            with protect_download(
+                "add", client, hashes, paths=(save_path or "",), category=category, files=files,
+                guard_claim=guard_claim, paused=is_paused is True,
+            ):
                 cookie_to_use = cookie
                 if urls and cookie and not torrent_rules.is_magnet_link(urls):
                     if self.__sync_download_cookies(url=urls, cookie_header=cookie):
                         cookie_to_use = None
 
-                qbc_ret = client.torrents_add(
+                qbc_ret = _submit(client, "torrents_add",
                     urls=urls,
                     torrent_files=torrent_files,
                     save_path=save_path,
@@ -643,53 +794,75 @@ class Qbittorrent:
                     category=category,
                     **kwargs,
                 )
-                return self.__parse_add_torrent_response(qbc_ret)
+                result = self.__parse_add_torrent_response(qbc_ret)
+                if protection_enabled() and not result[0]:
+                    raise DownloadConflict("下载器未确认新增任务，请核对任务状态")
+                return result
         except DownloadConflict:
             raise
         except Exception as err:
             logger.error(f"添加种子出错：{str(err)}")
             return False, []
 
-    def start_torrents(self, ids: Union[str, list[str]]) -> bool:
+    def start_torrents(
+        self, ids: Iterable[str], *,
+        guard_claim: Optional[dict[str, object]] = None,
+    ) -> bool:
         """
         启动指定种子任务。
 
         :param ids: 种子哈希或哈希列表
+        :param guard_claim: 仅在复用外部预占时提供，不传给客户端
         :return: 请求完成时返回 True；未连接或请求失败时返回 False，不代表任务已完成该动作
         """
         if not self.qbc:
             return False
         try:
             client = self.qbc
-            with protect_download("start", client, ids):
-                client.torrents_resume(torrent_hashes=ids)
+            frozen = _task_snapshot(ids) if guard_claim is not None or protection_enabled() else ids
+            with protect_download("start", client, frozen, guard_claim=guard_claim):
+                _submit(client, "torrents_resume", torrent_hashes=frozen)
             return True
         except Exception as err:
             logger.error(f"启动种子出错：{str(err)}")
             return False
 
-    def stop_torrents(self, ids: Union[str, list[str]]) -> bool:
+    def stop_torrents(
+        self, ids: Iterable[str], *,
+        guard_claim: Optional[dict[str, object]] = None,
+    ) -> bool:
         """
         暂停指定种子任务。
 
         :param ids: 种子哈希或哈希列表
+        :param guard_claim: 仅在复用外部预占时提供，不传给客户端
         :return: 请求完成时返回 True；未连接或请求失败时返回 False，不代表任务已完成该动作
         """
         if not self.qbc:
             return False
         try:
-            self.qbc.torrents_pause(torrent_hashes=ids)
+            client = self.qbc
+            frozen = _task_snapshot(ids) if guard_claim is not None or protection_enabled() else ids
+            if guard_claim is None:
+                _submit(client, "torrents_pause", torrent_hashes=frozen)
+            else:
+                with protect_download("stop", client, frozen, guard_claim=guard_claim):
+                    _submit(client, "torrents_pause", torrent_hashes=frozen)
             return True
         except Exception as err:
             logger.error(f"暂停种子出错：{str(err)}")
             return False
 
-    def delete_torrents(self, delete_file: Optional[bool], ids: Union[str, list[str]]) -> bool:
+    def delete_torrents(
+        self, delete_file: Optional[bool], ids: Iterable[str], *,
+        guard_claim: Optional[dict[str, object]] = None,
+    ) -> bool:
         """
         删除指定种子任务，并按选项删除下载文件。
 
         :param delete_file: 是否同时删除下载文件
         :param ids: 种子哈希或哈希列表
+        :param guard_claim: 仅在复用外部预占时提供，不传给客户端
         :return: 请求完成时返回 True；未连接或请求失败时返回 False，不代表任务已完成该动作
         """
         if not self.qbc:
@@ -698,8 +871,11 @@ class Qbittorrent:
             return False
         try:
             client = self.qbc
-            with protect_download("delete" if delete_file else "detach", client, ids):
-                client.torrents_delete(delete_files=delete_file, torrent_hashes=ids)
+            frozen = _task_snapshot(ids) if guard_claim is not None or protection_enabled() else ids
+            if (guard_claim is not None or protection_enabled()) and type(delete_file) is not bool:
+                raise DownloadConflict("删除范围不明确")
+            with protect_download("delete" if delete_file else "detach", client, frozen, guard_claim=guard_claim):
+                _submit(client, "torrents_delete", delete_files=delete_file, torrent_hashes=frozen)
             return True
         except Exception as err:
             logger.error(f"删除种子出错：{str(err)}")
@@ -731,10 +907,11 @@ class Qbittorrent:
             logger.error(f"获取种子文件列表出错：{str(last_error)}")
         return None
 
-    def set_files(self, **kwargs: object) -> bool:
+    def set_files(self, *, guard_claim: Optional[dict[str, object]] = None, **kwargs: object) -> bool:
         """
         设置任务文件的下载优先级。
 
+        :param guard_claim: 外部选集操作的单次预占凭证
         :param kwargs: 需包含 torrent_hash 和非空 file_ids；priority 为 0 时不下载，为 1 时普通下载
         :return: 请求完成时返回 True；未连接或请求失败时返回 False，不代表任务已完成该动作
         """
@@ -744,12 +921,20 @@ class Qbittorrent:
             return False
         try:
             client = self.qbc
+            priority = kwargs.get("priority")
             indices = kwargs["file_ids"]
-            file_ids = tuple(indices) if isinstance(indices, (list, tuple)) else ()
-            with protect_download("selection", client, str(kwargs["torrent_hash"]), file_ids=file_ids):
-                client.torrents_file_priority(
+            file_ids: tuple[int, ...] = ()
+            if guard_claim is not None or protection_enabled():
+                _single_hash(kwargs["torrent_hash"])
+                file_ids = _file_snapshot(indices, priority)
+                indices = file_ids
+            with protect_download(
+                "selection", client, str(kwargs["torrent_hash"]), file_ids=file_ids, guard_claim=guard_claim,
+                priority=priority if isinstance(priority, int) else None,
+            ):
+                _submit(client, "torrents_file_priority",
                     torrent_hash=kwargs.get("torrent_hash"),
-                    file_ids=kwargs.get("file_ids"),
+                    file_ids=indices,
                     priority=kwargs.get("priority"),
                 )
             return True
@@ -810,19 +995,24 @@ class Qbittorrent:
 
         return download_limit / 1024, upload_limit / 1024
 
-    def recheck_torrents(self, ids: Union[str, list[str]]) -> bool:
+    def recheck_torrents(
+        self, ids: Iterable[str], *,
+        guard_claim: Optional[dict[str, object]] = None,
+    ) -> bool:
         """
         请求重新校验指定任务的下载文件。
 
         :param ids: 种子哈希或哈希列表
+        :param guard_claim: 仅在复用外部预占时提供，不传给客户端
         :return: 请求完成时返回 True；未连接或请求失败时返回 False，不代表任务已完成该动作
         """
         if not self.qbc:
             return False
         try:
             client = self.qbc
-            with protect_download("recheck", client, ids):
-                client.torrents_recheck(torrent_hashes=ids)
+            frozen = _task_snapshot(ids) if guard_claim is not None or protection_enabled() else ids
+            with protect_download("recheck", client, frozen, guard_claim=guard_claim):
+                _submit(client, "torrents_recheck", torrent_hashes=frozen)
             return True
         except Exception as err:
             logger.error(f"重新校验种子出错：{str(err)}")
@@ -892,8 +1082,10 @@ class Qbittorrent:
             return False
         try:
             client = self.qbc
+            if protection_enabled():
+                _single_hash(hash_string)
             with protect_download("relocate", client, hash_string, paths=(location,)):
-                client.torrents_set_location(location=location, torrent_hashes=hash_string)
+                _submit(client, "torrents_set_location", location=location, torrent_hashes=hash_string)
             return True
         except Exception as err:
             logger.error(f"设置种子保存目录出错：{str(err)}")
@@ -911,8 +1103,10 @@ class Qbittorrent:
             return False
         try:
             client = self.qbc
+            if protection_enabled():
+                _single_hash(hash_string)
             with protect_download("category", client, hash_string, category=category):
-                client.torrents_set_category(category=category or "", torrent_hashes=hash_string)
+                _submit(client, "torrents_set_category", category=category or "", torrent_hashes=hash_string)
             return True
         except Exception as err:
             logger.error(f"设置种子分类出错：{str(err)}")
