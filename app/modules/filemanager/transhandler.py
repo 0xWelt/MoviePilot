@@ -18,6 +18,7 @@ from app.application.classification.reference import (
     ensure_path_within_root,
 )
 from app.application.directory import DirectoryHelper, build_media_library_path
+from app.application.download.protection import protect_download, protection_enabled
 from app.application.messaging.message import TemplateHelper
 from app.application.storage import StorageHelper
 from app.application.transfer.execution import (
@@ -63,6 +64,29 @@ _EXPLICIT_SINGLE_SE_RE = re.compile(
     r"(?:^|[\s.\-_\[【(（])S(\d{1,3})E(\d{1,4})(?!\s*-?\s*E\d)(?=$|[\s.\-_\]】)）])",
     re.IGNORECASE | re.ASCII,
 )
+
+
+def _check_download_paths(checkpoint: TransferPlanCheckpoint) -> None:
+    """
+    在首个实际步骤前核实整批本地叶子，防止先移动目录的一部分才发现引用冲突。
+
+    路径按源、目标成对传递，非本地一端留空。预检不能替代底层写删时对实时身份的复核。
+    """
+    if not protection_enabled():
+        return
+    paths: list[str] = []
+    for item in checkpoint.items:
+        source = item.source_fileitem
+        source_type = checkpoint.planning_input.get_storage_type(str(source.get("storage") or "local"))
+        target_type = checkpoint.planning_input.get_storage_type(item.target_storage)
+        if source_type == "local" or target_type == "local":
+            paths.extend((
+                str(source["path"]) if source_type == "local" else "",
+                item.target_path if target_type == "local" else "",
+            ))
+    if paths:
+        with protect_download(f"plan_{checkpoint.resolved_transfer_type}", paths=tuple(paths), storage="local"):
+            pass
 
 
 class TransHandler:
@@ -2396,6 +2420,7 @@ class TransHandler:
                 need_notify=False,
             )
 
+        _check_download_paths(checkpoint)
         if fileitem.type == "dir":
             stream_path = Path(cast(str, fileitem.path)) / "BDMV" / "STREAM"
             stream_sizes = [
@@ -2656,12 +2681,15 @@ class TransHandler:
         """
         if transfer_type not in ("copy", "move"):
             return False, f"不支持的整理方式：{transfer_type}"
-        target_file.parent.mkdir(parents=True, exist_ok=True)
+        if not target_file.parent.exists():
+            with protect_download("mkdir", paths=(str(target_file.parent),), storage="local"):
+                target_file.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".mp-download-", dir=target_file.parent) as temp_dir:
             tmp_file = source_oper.download(fileitem=fileitem, path=Path(temp_dir))
             if not tmp_file:
                 return False, f"{fileitem.path} {fileitem.storage} 下载失败"
-            move_result, move_error = SystemUtils.move(tmp_file, target_file)
+            with protect_download("move", paths=(str(tmp_file), str(target_file)), storage="local"):
+                move_result, move_error = SystemUtils.move(tmp_file, target_file)
             if move_result != 0:
                 return False, f"{fileitem.path} 下载后移动到 {target_file} 失败：{move_error}"
             if transfer_type == "move" and not source_oper.delete(fileitem):
@@ -2685,7 +2713,8 @@ class TransHandler:
         :return: 操作成功标记及错误说明
         """
         if not target_file.parent.exists():
-            target_file.parent.mkdir(parents=True, exist_ok=True)
+            with protect_download("mkdir", paths=(str(target_file.parent),), storage="local"):
+                target_file.parent.mkdir(parents=True, exist_ok=True)
         if transfer_type == "copy":
             state = source_oper.copy(fileitem, target_file.parent, target_file.name)
         elif transfer_type == "move":

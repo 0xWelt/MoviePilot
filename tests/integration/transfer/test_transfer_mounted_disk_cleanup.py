@@ -7,11 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.adapters.system.host import SystemUtils
+from app.application.download import protection
+from app.application.transfer.jobs import JobManager
 from app.application.transfer.workflow import TransferTask
 from app.chain.transfer.facade import TransferChain
 from app.domain.meta.metabase import MetaBase
 from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
+from app.schemas.transfer import TransferJob, TransferJobTask
 
 
 def _make_task(
@@ -219,3 +222,36 @@ def test_empty_source_dir_cleanup_failure_is_isolated():
     storage_chain.delete_media_file.assert_called_once_with(
         fileitem, delete_self=False
     )
+
+
+def test_protected_move_limits_cleanup_to_current_downloader(monkeypatch):
+    """
+    同季两个实例即使同哈希也不能互相清理，其他下载和无哈希附件保持原样。
+    """
+    monkeypatch.setattr(protection, "_guard", Mock())
+    task = _make_task()
+    task.downloader, task.download_hash = "second", "shared"
+    task.meta = MetaBase("Show")
+    task.meta.begin_season = 1
+    chain = object.__new__(TransferChain)
+    chain.jobview = JobManager()
+    tasks = [
+        TransferJobTask(downloader=name, download_hash=digest, state="completed", fileitem=task.fileitem)
+        for name, digest in [("first", "shared"), ("second", "shared"), ("second", "other"), (None, None)]
+    ]
+    chain.jobview._job_view[(None, 1)] = TransferJob(season=1, tasks=tasks)
+    chain._can_delete_torrent = Mock(return_value=True)
+    chain.remove_torrents = Mock(return_value=True)
+    with patch("app.chain.transfer.settlement.get_configured_system_config", return_value=Mock()), patch(
+        "app.chain.transfer.settlement.StorageChain"
+    ) as storage:
+        chain._cleanup_successful_transfer(task, Mock(), Mock())
+    chain.remove_torrents.assert_called_once_with("shared", downloader="second")
+    storage.assert_not_called()
+    assert not chain.jobview.is_torrent_success("shared", "absent")
+    tasks[0].state = "waiting"
+    assert chain._can_cleanup_transfer(task)
+    tasks[0].downloader = None
+    assert not chain._can_cleanup_transfer(task)
+    task.downloader = None
+    assert not chain._can_cleanup_transfer(task)

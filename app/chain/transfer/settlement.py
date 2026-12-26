@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 from app.application.chain.events import TransferResultSettlement
 from app.application.configuration import get_configured_system_config
+from app.application.download.protection import protection_enabled
 from app.application.history import (
     TransferHistoryRepository,
     TransferHistorySnapshot,
@@ -159,6 +160,7 @@ def _record_downloader_cleanup_failure(
         download_hash: str,
         fallback_history_id: Optional[int],
         cleanup_error: str,
+        downloader: Optional[str] = None,
 ) -> None:
     """
     把同一下载任务下所有成功入库记录标记为清理失败，单条写入失败不阻断其余记录。
@@ -167,7 +169,7 @@ def _record_downloader_cleanup_failure(
         history_ids = {
             item.id
             for item in transferhis.list_by_hash(download_hash)
-            if item.status and item.id
+            if item.status and item.id and (not downloader or item.downloader == downloader)
         }
     except Exception as cleanup_history_error:
         logger.error(
@@ -682,6 +684,14 @@ class TransferSettlementOwner(_TransferOwnerBase):
         except Exception as error:
             logger.error("整理失败后的智能助手接管提交失败：%s", error, exc_info=True)
 
+    def _torrent_settled(self, download_hash: str, downloader: Optional[str]) -> bool:
+        """
+        在保护模式下按实际实例与哈希判断，不把缺少下载器的记录交给默认端。
+        """
+        if protection_enabled():
+            return bool(downloader and self.jobview.is_torrent_success(download_hash, downloader))
+        return bool(self.jobview.is_torrent_success(download_hash))
+
     def _can_cleanup_transfer(self, task: TransferTask) -> bool:
         """
         下载任务按种子判定成功；无种子整理沿用整个媒体作业的完成边界。
@@ -690,7 +700,7 @@ class TransferSettlementOwner(_TransferOwnerBase):
         :return: 该种子或无种子作业是否全部成功
         """
         if task.download_hash:
-            return cast(bool, self.jobview.is_torrent_success(task.download_hash))
+            return self._torrent_settled(task.download_hash, task.downloader)
         return cast(bool, self.jobview.is_success(task))
 
     def _cleanup_successful_transfer(
@@ -703,6 +713,13 @@ class TransferSettlementOwner(_TransferOwnerBase):
         tasks = self.jobview.success_tasks(
             task.mediainfo, cast(MetaBase, task.meta).begin_season
         )
+        if protection_enabled():
+            # 同一季可能混用多个实例和整理方式，只能清理本次移动的任务或无哈希源。
+            tasks = [
+                item for item in tasks
+                if (item.downloader, item.download_hash) == (task.downloader, task.download_hash)
+                and (task.download_hash or item.fileitem == task.fileitem)
+            ]
         system_config_oper = get_configured_system_config()
         transfer_exclude_words = system_config_oper.get(
             SystemConfigKey.TransferExcludeWords
@@ -716,7 +733,7 @@ class TransferSettlementOwner(_TransferOwnerBase):
         for t in tasks:
             if t.download_hash and t.download_hash not in processed_hashes:
                 # 检查该种子的所有任务（跨作业）是否都已成功
-                if self.jobview.is_torrent_success(t.download_hash):
+                if self._torrent_settled(t.download_hash, t.downloader):
                     processed_hashes.add(t.download_hash)
                     # 检查与删除之间不能被下载链在同一任务上追加文件，否则会连同新文件一起删掉，
                     # 见 downloader_task_locks。
@@ -747,6 +764,7 @@ class TransferSettlementOwner(_TransferOwnerBase):
                                     self._TransferChain__transfer_history_id(history)
                                 ),
                                 cleanup_error=cleanup_error,
+                                downloader=t.downloader if protection_enabled() else None,
                             )
                             self.post_message(
                                 Message(
@@ -853,7 +871,7 @@ class TransferSettlementOwner(_TransferOwnerBase):
         if (
                 not history_exists
                 or not download_hash
-                or not self.jobview.is_torrent_success(download_hash)
+                or not self._torrent_settled(download_hash, downloader)
         ):
             return
         with downloader_task_locks.hold({download_hash}):
@@ -865,7 +883,7 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     f"种子 {download_hash} 尚未下载完成或状态未知，暂不设置已整理标签"
                 )
                 return
-            if not self.jobview.is_torrent_success(download_hash):
+            if not self._torrent_settled(download_hash, downloader):
                 logger.debug(
                     f"种子 {download_hash} 存在未成功的整理任务，暂不设置已整理标签"
                 )

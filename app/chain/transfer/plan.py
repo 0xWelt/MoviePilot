@@ -2,6 +2,7 @@
 持久整理计划构建、恢复与兼容 provider 执行。
 """
 
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple, Union, cast
@@ -12,6 +13,7 @@ from app.application.classification.reference import (
     apply_persisted_classification_snapshot,
     effective_classification_snapshot,
 )
+from app.application.download.protection import protect_download
 from app.application.storage import StorageModuleCallPolicy, StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionConflictError,
@@ -869,7 +871,15 @@ class TransferPlanningOwner(_TransferOwnerBase):
             """
             按冻结顺序调用旧 provider，并校验其兼容返回类型。
             """
-            with storage_policy.reference_scope(), module_provider_call_policy(storage_policy):
+            # 旧提供方可能直接写存储，在准备清理旧目标之前确认调用范围。
+            guard = nullcontext() if invocation.preview else protect_download(
+                "legacy_transfer",
+                hashes=task.download_hash or (),
+                paths=(str(invocation.fileitem.get("path") or ""), str(invocation.target_path or "")),
+                downloader=task.downloader,
+                storage=str(invocation.fileitem.get("storage") or "local"),
+            )
+            with guard, storage_policy.reference_scope(), module_provider_call_policy(storage_policy):
                 result = self._module_dispatcher.execute_frozen_plugin_providers(
                     "transfer",
                     providers,

@@ -865,19 +865,27 @@ class JobManager:
                 return False
             return True
 
-    def is_torrent_success(self, download_hash: str) -> bool:
+    def is_torrent_success(self, download_hash: str, downloader: Optional[str] = None) -> bool:
         """
-        检查指定种子的所有任务是否都已成功
+        检查指定种子的所有任务是否都已成功。
+
+        :param download_hash: 下载任务哈希
+        :param downloader: 指定实例时必须有匹配任务，归属不明的未完成任务仍阻止清理
+        :return: 相关任务均已完成；未指定实例时保留旧的空集合判定
         """
         with job_lock:
-            if any(
-                    task.state != "completed"
-                    for job in self._job_view.values()
-                    for task in _job_tasks(job)
-                    if task.download_hash == download_hash
-            ):
-                return False
-            return True
+            matched = not downloader
+            for job in self._job_view.values():
+                for task in _job_tasks(job):
+                    if task.download_hash != download_hash:
+                        continue
+                    if downloader and task.downloader and task.downloader != downloader:
+                        continue
+                    if task.state != "completed":
+                        return False
+                    if task.downloader == downloader:
+                        matched = True
+            return matched
 
     def has_tasks(
             self,

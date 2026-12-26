@@ -4,6 +4,7 @@
 
 import errno
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from app import schemas
+from app.application.download import protection
 from app.modules.filemanager.storages import local as local_storage_module
 from app.schemas.exception import StorageQueryError
 
@@ -396,3 +398,58 @@ def test_exdev_move_fallback_logs_warning(tmp_path: Path) -> None:
     assert not source.exists()
     assert target.read_bytes() == b"cross-device-payload"
     warning_log.assert_called_once()
+
+
+def test_protected_local_mutations_preserve_aliases_and_siblings(tmp_path, monkeypatch):
+    """
+    对相同物理文件及其目录拒绝破坏性操作，仍能建立独立软链接及移动同级文件。
+    """
+    storage = _make_storage()
+    folder = tmp_path / "disc"
+    folder.mkdir()
+    source = folder / "video.mkv"
+    source.write_bytes(b"shared")
+    alias = tmp_path / "alias.mkv"
+    alias.hardlink_to(source)
+    sibling = folder / "sibling.mkv"
+    sibling.write_bytes(b"other")
+    library = tmp_path / "library.mkv"
+    item = storage.get_item(source)
+    sibling_item = storage.get_item(sibling)
+
+    def guard(effect):
+        """
+        检查目录删除及实际文件别名，软链接只改变目标名称。
+        """
+        paths = tuple(map(Path, effect.paths))
+        if effect.action == "softlink":
+            paths = paths[1:]
+        for path in paths:
+            if source.is_relative_to(path) or (path.exists() and path.samefile(source)):
+                raise protection.DownloadConflict()
+        return nullcontext()
+
+    monkeypatch.setattr(protection, "_guard", guard)
+    assert storage.softlink(item, library)
+    assert not storage.delete(storage.get_item(folder))
+    assert not storage.delete(storage.get_item(alias))
+    assert not storage.rename(item, "moved.mkv")
+    assert not storage.move(item, tmp_path, "moved.mkv")
+    assert not storage.copy(sibling_item, tmp_path, alias.name)
+    assert storage.move(sibling_item, tmp_path, "other.mkv")
+    assert library.is_symlink() and library.samefile(source) and alias.samefile(source)
+    assert source.read_bytes() == b"shared"
+
+
+def test_guard_blocks_stale_partial_if_referenced(tmp_path, monkeypatch):
+    """
+    旁路清理也经过引用保护，不能只凭陈旧时间删除文件。
+    """
+    storage = _make_storage()
+    partial = tmp_path / ("x" + storage.PARTIAL_SUFFIX)
+    partial.write_bytes(b"held")
+    os.utime(partial, (1, 1))
+    monkeypatch.setattr(protection, "_guard", None)
+    protection.configure_download_guard(enabled=True)
+    storage._cleanup_stale_partials(tmp_path)
+    assert partial.read_bytes() == b"held"

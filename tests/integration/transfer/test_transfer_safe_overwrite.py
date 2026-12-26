@@ -6,6 +6,7 @@ import errno
 import os
 import shutil
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.application.download import protection
 from app.application.storage import StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionCommand,
@@ -1878,3 +1880,61 @@ def test_uncommitted_promotion_does_not_adopt_replaced_target_as_success_evidenc
     assert source.read_bytes() == b"new-version"
     assert target.read_bytes() == b"partial"
     assert next(tmp_path.glob(".mp-backup-*")).read_bytes() == b"old-version"
+
+
+def test_protected_directory_checks_every_leaf_before_moving(tmp_path, monkeypatch):
+    """
+    蓝光目录中只有附件相交时，首个视频文件也不能先行移动。
+    """
+    source = tmp_path / "disc"
+    target = tmp_path / "library"
+    source.mkdir()
+    video, extra = source / "movie.mkv", source / "extra.srt"
+    video.write_bytes(b"video")
+    extra.write_bytes(b"extra")
+    plan = _checkpoint(source, target, transfer_type="move")
+    leaves = tuple(
+        replace(_checkpoint(path, target / path.name).items[0], sequence=index)
+        for index, path in enumerate((video, extra))
+    )
+    plan = replace(plan, items=leaves)
+    actions = []
+
+    def guard(effect):
+        """
+        模拟仅保护最后一项的只读引用。
+        """
+        actions.append(effect.action)
+        if str(extra) in effect.paths:
+            raise protection.DownloadConflict()
+        return nullcontext()
+
+    monkeypatch.setattr(protection, "_guard", guard)
+    with pytest.raises(protection.DownloadConflict):
+        _execute(plan, monkeypatch, None)
+    assert actions == ["plan_move"]
+    assert video.exists() and extra.exists() and not target.exists()
+
+
+def test_protected_softlink_allows_read_but_checks_overwrite(tmp_path, monkeypatch):
+    """
+    源只读允许软链整理，目标在预检后受保护则在替换前保留原链接。
+    """
+    source, original, target = (tmp_path / name for name in ("new.mkv", "old.mkv", "Movie.2026.mkv"))
+    source.write_bytes(b"new")
+    original.write_bytes(b"old")
+    target.symlink_to(original)
+
+    def guard(effect):
+        """
+        模拟预检后出现的新目标引用。
+        """
+        if effect.action == "rename_file" and str(target) in effect.paths:
+            raise protection.DownloadConflict()
+        return nullcontext()
+
+    monkeypatch.setattr(protection, "_guard", guard)
+    checkpoint = _checkpoint(source, target, transfer_type="softlink")
+    result = _execute(checkpoint, monkeypatch, None)
+    assert not result.success
+    assert target.samefile(original) and source.read_bytes() == b"new"

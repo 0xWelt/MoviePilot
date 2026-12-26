@@ -13,6 +13,7 @@ from typing import Any, List, Optional
 from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
+from app.application.download.protection import DownloadConflict, protect_download
 from app.modules.filemanager.storages import StorageBase, transfer_process
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
@@ -166,7 +167,8 @@ class LocalStorage(StorageBase):
             return None
         path_obj = Path(fileitem.path) / name
         if not path_obj.exists():
-            path_obj.mkdir(parents=True, exist_ok=True)
+            with protect_download("mkdir", paths=(str(path_obj),), storage="local"):
+                path_obj.mkdir(parents=True, exist_ok=True)
         return self.__get_diritem(path_obj)
 
     def get_folder(self, path: Path) -> Optional[_SchemaFileItem]:
@@ -177,7 +179,8 @@ class LocalStorage(StorageBase):
         :return: 目录信息；文件系统错误向上传播
         """
         if not path.exists():
-            path.mkdir(parents=True, exist_ok=True)
+            with protect_download("mkdir", paths=(str(path),), storage="local"):
+                path.mkdir(parents=True, exist_ok=True)
         return self.__get_diritem(path)
 
     def get_item(self, path: Path) -> Optional[_SchemaFileItem]:
@@ -248,10 +251,12 @@ class LocalStorage(StorageBase):
             logger.error(f"【本地】读取待删除文件状态失败：{e}")
             return False
         try:
-            if info["is_file"]:
-                fsproxy.unlink(path_obj)
-            else:
-                fsproxy.rmtree(path_obj)
+            action = "unlink" if info["is_file"] else "rmtree"
+            with protect_download(action, paths=(str(path_obj),), storage="local"):
+                if info["is_file"]:
+                    fsproxy.unlink(path_obj)
+                else:
+                    fsproxy.rmtree(path_obj)
         except Exception as e:
             logger.error(f"【本地】删除文件失败：{e}")
             return False
@@ -269,7 +274,9 @@ class LocalStorage(StorageBase):
             return False
         path_obj = Path(fileitem.path)
         try:
-            fsproxy.rename(path_obj, path_obj.parent / name)
+            target = path_obj.parent / name
+            with protect_download("rename_file", paths=(str(path_obj), str(target)), storage="local"):
+                fsproxy.rename(path_obj, target)
         except (FileNotFoundError, NotADirectoryError):
             return False
         except Exception as e:
@@ -405,9 +412,10 @@ class LocalStorage(StorageBase):
             for item in directory.glob(f"*{cls.PARTIAL_SUFFIX}"):
                 try:
                     if item.stat().st_mtime < threshold:
-                        item.unlink()
+                        with protect_download("unlink", paths=(str(item),), storage="local"):
+                            item.unlink()
                         logger.info(f"【本地】已清理中断残留的临时文件：{item}")
-                except OSError:
+                except (OSError, DownloadConflict):
                     continue
         except Exception as err:
             logger.debug(f"【本地】清理临时文件失败：{directory} - {err}")
@@ -607,9 +615,10 @@ class LocalStorage(StorageBase):
             dir_path = Path(fileitem.path)
             target_path = dir_path / (new_name or path.name)
             # 先原子地把内容落到目标，确认完整之后才删源
-            if self._write_atomically(path, target_path):
-                path.unlink()
-                return self.get_item(target_path)
+            with protect_download("move", paths=(str(path), str(target_path)), storage="local"):
+                if self._write_atomically(path, target_path):
+                    path.unlink()
+                    return self.get_item(target_path)
         except Exception as err:
             logger.error(f"【本地】上传文件失败：{err}")
         return None
@@ -646,11 +655,12 @@ class LocalStorage(StorageBase):
         """
         if not fileitem.path:
             return False
-        return self._write_atomically(
-            Path(fileitem.path),
-            path / new_name,
-            try_reflink=try_reflink,
-        )
+        dest = path / new_name
+        try:
+            with protect_download("copy", paths=(fileitem.path, str(dest)), storage="local"):
+                return self._write_atomically(Path(fileitem.path), dest, try_reflink=try_reflink)
+        except DownloadConflict:
+            return False
 
     def move(
             self,
@@ -676,6 +686,16 @@ class LocalStorage(StorageBase):
         dest = path / new_name
         if src == dest:
             return True
+        try:
+            with protect_download("move", paths=(str(src), str(dest)), storage="local"):
+                return self._move_file(src, dest)
+        except DownloadConflict:
+            return False
+
+    def _move_file(self, src: Path, dest: Path) -> bool:
+        """
+        同一预占内完成重命名或跨盘复制及删源，不能在复制成功时提前释放。
+        """
         try:
             # 同一文件系统内 rename 是原子操作：中断后要么完全成功、要么完全
             # 没发生，既不需要临时文件也不会留下半成品。直接尝试而不预先比较
@@ -708,7 +728,11 @@ class LocalStorage(StorageBase):
         if not fileitem.path:
             return False
         file_path = Path(fileitem.path)
-        code, message = SystemUtils.link(file_path, target_file)
+        try:
+            with protect_download("link", paths=(fileitem.path, str(target_file)), storage="local"):
+                code, message = SystemUtils.link(file_path, target_file)
+        except DownloadConflict:
+            return False
         if code != 0:
             logger.error(f"【本地】硬链接文件失败：{message}")
             return False
@@ -726,7 +750,16 @@ class LocalStorage(StorageBase):
         """
         if not fileitem.path:
             return False
-        file_path = Path(fileitem.path)
+        try:
+            with protect_download("softlink", paths=(fileitem.path, str(target_file)), storage="local"):
+                return self._create_softlink(Path(fileitem.path), target_file)
+        except DownloadConflict:
+            return False
+
+    def _create_softlink(self, file_path: Path, target_file: Path) -> bool:
+        """
+        在源文件只读引用与目标名称保护内完成创建或原子修复。
+        """
         link_file = target_file
         try:
             if target_file.is_symlink() and self.get_item_strict(target_file) is None:
@@ -767,7 +800,11 @@ class LocalStorage(StorageBase):
         if not fileitem.path:
             logger.error("【本地】引用链接文件失败：源文件路径为空")
             return False
-        code, message = SystemUtils.reflink(Path(fileitem.path), target_file)
+        try:
+            with protect_download("reflink", paths=(fileitem.path, str(target_file)), storage="local"):
+                code, message = SystemUtils.reflink(Path(fileitem.path), target_file)
+        except DownloadConflict:
+            return False
         if code != 0:
             logger.error(f"【本地】引用链接文件失败：{message}")
             return False

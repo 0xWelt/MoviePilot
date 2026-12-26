@@ -92,3 +92,22 @@ def test_downloader_cleanup_failure_keeps_fallback_when_history_query_fails() ->
     )
 
     assert writes == [(99, "failed", "下载器清理失败")]
+
+
+def test_protected_cleanup_feedback_is_instance_scoped():
+    """
+    同哈希清理失败不能修改另一实例的入库回执。
+    """
+    writes = []
+    repository = SimpleNamespace(
+        list_by_hash=lambda _: [
+            SimpleNamespace(id=11, status=True, downloader="left"),
+            SimpleNamespace(id=12, status=True, downloader="right"),
+        ],
+        update_cleanup_status=lambda *args: writes.append(args),
+    )
+    TransferSettlementOwner._record_downloader_cleanup_failure(
+        repository, download_hash="same", fallback_history_id=12,
+        cleanup_error="保护冲突", downloader="right",
+    )
+    assert writes == [(12, "failed", "保护冲突")]
