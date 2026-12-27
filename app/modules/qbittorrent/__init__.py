@@ -222,6 +222,10 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
                     added_torrent_ids=added_torrent_ids,
                     tag=tag,
                     expected_hashes=expected_hashes,
+                    original_files=(
+                        tuple((item.name, item.length) for item in torrent_from_file.files)
+                        if managed_add and is_paused and torrent_from_file else ()
+                    ),
                     torrent_desc=torrent_desc,
                     is_paused=is_paused,
                     episodes=episodes,
@@ -253,6 +257,7 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
             added_torrent_ids: Iterable[str],
             tag: str,
             expected_hashes: frozenset[str],
+            original_files: tuple[tuple[str, int], ...],
             torrent_desc: str,
             is_paused: bool,
             episodes: Optional[Set[int]],
@@ -267,6 +272,8 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
 
         优先使用响应返回的任务 ID，其次按临时标签轮询，超时后按已知哈希兜底区分本次新建与
         静默去重的已有任务；仍未查到时返回“已受理但未确认”说明。
+
+        :param original_files: 受管选集新增时从提交原件取得的完整相对路径和字节数
         """
         torrent_hash = next(iter(added_torrent_ids), None)
         if not torrent_hash:
@@ -299,7 +306,7 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
         if is_paused:
             result = self._finish_selected_download(
                 server, torrent_hash, episodes or set(), custom_words, downloader, torrent_layout,
-                episode_selection,
+                episode_selection, original_files,
             )
             return result, torrent_hash, temporary_tag_cleaned
         if server.is_force_resume():
@@ -539,11 +546,16 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
             self, server: Qbittorrent, torrent_hash: str, episodes: Set[int], custom_words: Optional[str],
             downloader: Optional[str], torrent_layout: Optional[str],
             episode_selection: Optional[torrent_rules.EpisodeSelection] = None,
+            original_files: tuple[tuple[str, int], ...] = (),
     ) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
         """
         完成新任务选集，失败不向下载链返回成功 hash。
+
+        :param original_files: 受管新增时的原种文件清单，不能以事后的下载器状态替代
         """
-        selected, message = self._select_download_files(server, torrent_hash, episodes, custom_words, episode_selection)
+        selected, message = self._select_download_files(
+            server, torrent_hash, episodes, custom_words, episode_selection, original_files,
+        )
         if not selected:
             if protection_enabled():
                 return downloader or self.get_default_config_name(), None, None, DOWNLOAD_TASK_MANAGED_PENDING
@@ -617,22 +629,98 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
         return None
 
     @staticmethod
+    def _apply_file_priorities(
+            server: Qbittorrent, torrent_hash: str, wanted: list[int], unwanted: list[int],
+            initial_priorities: Optional[dict[int, int]],
+    ) -> Optional[str]:
+        """
+        先取消未选文件，再启用仍被禁用的目标文件，保留原有的异步回读和旧客户端处理顺序。
+
+        :param wanted: 本次要下载的文件索引
+        :param unwanted: 本次不下载的文件索引
+        :param initial_priorities: 首次读取的文件优先级，客户端未完整提供时为 None
+        :return: 优先级设置失败的原因，成功时返回 None
+        """
+        if unwanted and not server.set_files(torrent_hash=torrent_hash, file_ids=unwanted, priority=0):
+            return "文件优先级设置未确认"
+        if initial_priorities is not None:
+            unwanted_ids = set(unwanted)
+            wanted_ids = set(wanted)
+            if unwanted:
+                settled = QbittorrentModule._wait_for_file_priorities(
+                    server, torrent_hash, unwanted_ids=unwanted_ids, wanted_ids=set(),
+                )
+                if settled is None:
+                    return "取消不需要的文件优先级未确认"
+                current_priorities = {
+                    item["id"]: item.get("priority", 0) for item in settled if "id" in item
+                }
+            else:
+                current_priorities = initial_priorities
+            pending_wanted = [fid for fid in wanted if (current_priorities.get(fid) or 0) == 0]
+            if pending_wanted:
+                if not server.set_files(torrent_hash=torrent_hash, file_ids=pending_wanted, priority=1):
+                    return "目标文件优先级设置未确认"
+                if QbittorrentModule._wait_for_file_priorities(
+                    server, torrent_hash, unwanted_ids=unwanted_ids, wanted_ids=wanted_ids,
+                ) is None:
+                    return "启动前文件优先级状态未确认"
+        elif not server.set_files(torrent_hash=torrent_hash, file_ids=wanted, priority=1):
+            return "目标文件优先级设置未确认"
+        return None
+
+    @staticmethod
+    def _managed_file_index(
+            files: Iterable[dict[str, Any]], original_files: tuple[tuple[str, int], ...],
+            wanted: Optional[Set[int]] = None,
+    ) -> dict[int, tuple[str, int]]:
+        """
+        将下载器索引绑定到原件路径和大小，拒绝不完整清单及未知优先级。
+
+        :param files: 下载器一次完整回读的文件表
+        :param original_files: 原种全部文件的相对路径和字节数，不假设客户端按原种顺序编号
+        :param wanted: 启动前必须且只能启用的索引，首次读取时不约束选中状态
+        :return: 索引到文件的映射，无法核实返回空字典
+        """
+        index = {}
+        for item in files:
+            fid, priority = item.get("id"), item.get("priority")
+            name, size = item.get("name"), item.get("size")
+            if type(fid) is not int or fid in index or type(item.get("index")) is not int or item["index"] != fid:
+                return {}
+            if not isinstance(name, str) or type(size) is not int or type(priority) is not int:
+                return {}
+            if priority not in (0, 1, 6, 7) or (wanted is not None and (priority > 0) != (fid in wanted)):
+                return {}
+            index[fid] = (name, size)
+        if set(index) != set(range(len(original_files))) or sorted(index.values()) != sorted(original_files):
+            return {}
+        return index
+
+    @staticmethod
     def _select_download_files(
             server: Qbittorrent, torrent_hash: str, episodes: Set[int], custom_words: Optional[str],
             episode_selection: Optional[torrent_rules.EpisodeSelection] = None,
+            original_files: tuple[tuple[str, int], ...] = (),
     ) -> Tuple[bool, str]:
         """
         验证全部目标集数及优先级后启动；失败不确认成功，并明确暂停或未知状态。
 
         视频按目标集交集选择，保留无集号非视频附件；单集请求保留唯一视频兜底。
         有目标季时先核对季集依据，跨季冲突不参与兜底。
+
+        :param original_files: 受管新增的完整原件清单，启动前再次验证索引和实际选择
         """
         failure = f"选集失败，任务 {torrent_hash} 保持暂停，请在下载器检查"
         paused = True
         torrent_files = server.get_files(
             torrent_hash, retry=_TORRENT_FILES_RETRY_TIMES, interval=_TORRENT_FILES_RETRY_INTERVAL,
         )
+        managed = protection_enabled()
         if not torrent_files:
+            # 受管新增已经提交原件，索引不可见时不能用整包试启来取元数据。
+            if managed:
+                return False, DOWNLOAD_TASK_MANAGED_PENDING
             torrent_files, paused, error = QbittorrentModule._fetch_files_with_metadata(
                 server, torrent_hash, failure,
             )
@@ -646,11 +734,14 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
             str(extension).lower()
             for extension in get_runtime_setting("RMT_MEDIAEXT", [])
         }
-        has_priorities = all("priority" in item for item in torrent_files)
+        if managed:
+            original_index = QbittorrentModule._managed_file_index(torrent_files, original_files)
+            if not original_index:
+                return False, DOWNLOAD_TASK_MANAGED_PENDING
         initial_priorities = (
             {item.get("id"): item.get("priority") for item in torrent_files}
-            if has_priorities
-            else {}
+            if all("priority" in item for item in torrent_files)
+            else None
         )
         try:
             wanted, unwanted, matched = torrent_rules.select_torrent_files(
@@ -661,30 +752,15 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
             torrent_files.clear()
         if not episodes or not episodes.issubset(matched):
             return False, f"{state_failure}：未找到目标集数 {sorted(set(episodes) - matched)}，请检查季集映射"
-        if unwanted and not server.set_files(torrent_hash=torrent_hash, file_ids=unwanted, priority=0):
-            return False, f"{state_failure}：文件优先级设置未确认"
-        if has_priorities:
-            unwanted_ids = set(unwanted)
-            wanted_ids = set(wanted)
-            if unwanted:
-                settled = QbittorrentModule._wait_for_file_priorities(
-                    server, torrent_hash, unwanted_ids=unwanted_ids, wanted_ids=set(),
-                )
-                if settled is None:
-                    return False, f"{state_failure}：取消不需要的文件优先级未确认"
-                current_priorities = {item.get("id"): item.get("priority") for item in settled}
-            else:
-                current_priorities = initial_priorities
-            pending_wanted = [fid for fid in wanted if (current_priorities.get(fid) or 0) == 0]
-            if pending_wanted:
-                if not server.set_files(torrent_hash=torrent_hash, file_ids=pending_wanted, priority=1):
-                    return False, f"{state_failure}：目标文件优先级设置未确认"
-                if QbittorrentModule._wait_for_file_priorities(
-                    server, torrent_hash, unwanted_ids=unwanted_ids, wanted_ids=wanted_ids,
-                ) is None:
-                    return False, f"{state_failure}：启动前文件优先级状态未确认"
-        elif not server.set_files(torrent_hash=torrent_hash, file_ids=wanted, priority=1):
-            return False, f"{state_failure}：目标文件优先级设置未确认"
+        error = QbittorrentModule._apply_file_priorities(server, torrent_hash, wanted, unwanted, initial_priorities)
+        if error:
+            return False, f"{state_failure}：{error}"
+        if managed:
+            current = server.get_files(torrent_hash)
+            if not current or QbittorrentModule._managed_file_index(
+                current, original_files, set(wanted),
+            ) != original_index:
+                return False, DOWNLOAD_TASK_MANAGED_PENDING
         started = (
             server.torrents_set_force_start(torrent_hash)
             if server.is_force_resume() else server.start_torrents(torrent_hash)

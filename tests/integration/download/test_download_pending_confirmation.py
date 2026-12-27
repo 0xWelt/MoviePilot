@@ -1660,7 +1660,62 @@ def test_subscribe_settle_confirmed_pending_tv_seasons_episodes_and_best_version
     ) == 1
 
 
-@pytest.mark.parametrize("failure", ["selection", "start", "lookup", "wrong_hash"])
+@pytest.mark.parametrize(
+    "drift", ["none", "empty", "missing", "extra", "index", "invalid_index", "swap", "path", "size", "wanted", "unwanted"],
+)
+def test_managed_selection_rechecks_original_files_before_start(monkeypatch: pytest.MonkeyPatch, drift: str) -> None:
+    """
+    优先级首次生效后再核原件及完整选集，索引或选择漂移时不得启动、补改或清理。
+    """
+    monkeypatch.setattr("app.application.download.protection._guard", MagicMock())
+    names = ["Show.S01E01.mkv", "Show.S01E02.mkv"]
+    content, digest = _build_torrent_bytes("Show", names)
+    server = MagicMock()
+    server.add_torrent.return_value = (True, [digest])
+    server.is_force_resume.return_value = False
+    server.start_torrents.return_value = True
+    initial = [{"id": i, "index": i, "name": f"Show/{name}", "size": 1024, "priority": 1}
+               for i, name in enumerate(names)]
+    settled = [dict(initial[0], priority=0), initial[1]]
+    final = [dict(row) for row in settled]
+    if drift == "empty":
+        final.clear()
+    elif drift == "missing":
+        final.pop(0)
+    elif drift == "extra":
+        final.append(dict(final[0], id=2, index=2, name="Show/extra.mkv"))
+    elif drift == "index":
+        final[0]["id"] = final[0]["index"] = 1
+    elif drift == "invalid_index":
+        final[0]["index"] = False
+    elif drift == "swap":
+        final[0]["name"], final[1]["name"] = final[1]["name"], final[0]["name"]
+    elif drift == "path":
+        final[1]["name"] = "Show/other.mkv"
+    elif drift == "size":
+        final[1]["size"] += 1
+    elif drift == "wanted":
+        final[1]["priority"] = 0
+    elif drift == "unwanted":
+        final[0]["priority"] = 1
+    server.get_files.side_effect = [initial, settled, final]
+    module = _build_downloader_module(QbittorrentModule, server)
+    _, task, _, message = module.download(
+        content=content, download_dir=Path("/downloads"), cookie="", downloader="qb", episodes={2},
+    )
+    server.set_files.assert_called_once_with(torrent_hash=digest, file_ids=[0], priority=0)
+    server.stop_torrents.assert_not_called()
+    server.delete_torrents.assert_not_called()
+    if drift == "none":
+        assert task == digest
+        server.start_torrents.assert_called_once_with(digest)
+    else:
+        assert task is None and message == DOWNLOAD_TASK_MANAGED_PENDING
+        server.start_torrents.assert_not_called()
+        server.torrents_set_force_start.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["selection", "start", "lookup", "wrong_hash", "empty_files"])
 def test_managed_add_requires_review_before_replacement(monkeypatch, failure):
     """
     新增已受理后任一步未决均须保留原意图，不能自动丢弃、补启动或换同季备选。
@@ -1673,8 +1728,9 @@ def test_managed_add_requires_review_before_replacement(monkeypatch, failure):
     server.add_torrent.return_value = (True, [] if failure == "lookup" else added)
     server.get_torrent_id_by_tag.return_value = None
     server.get_torrents.return_value = ([], False)
-    server.get_files.side_effect = lambda *_args, **_kwargs: [
-        {"id": i, "name": name, "priority": int(i == 1)} for i, name in enumerate(names)
+    server.get_files.side_effect = lambda *_args, **_kwargs: [] if failure == "empty_files" else [
+        {"id": i, "index": i, "name": f"Show/{name}", "size": 1024, "priority": int(i == 1)}
+        for i, name in enumerate(names)
     ]
     server.is_force_resume.return_value = False
     server.set_files.return_value = failure != "selection"
@@ -1687,6 +1743,9 @@ def test_managed_add_requires_review_before_replacement(monkeypatch, failure):
     server.delete_torrents.assert_not_called()
     server.stop_torrents.assert_not_called()
     assert server.start_torrents.call_count == int(failure == "start")
+    if failure == "empty_files":
+        server.set_files.assert_not_called()
+        server.torrents_set_force_start.assert_not_called()
 
     context = _tv_context("Show.S01")
     prepared = SimpleNamespace(
